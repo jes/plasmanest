@@ -1,0 +1,650 @@
+//! A single cutting plan feeds both the preview and the GRBL writer.
+use crate::{
+    geometry::{self, CURVE_TOL, Contour, EPS, P, Vertex},
+    model::Project,
+};
+use anyhow::{Result, bail};
+use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
+use geo::{
+    Area, BooleanOps, Buffer, Contains, Distance, Euclidean, Intersects, LineString, MultiPolygon,
+    Polygon, Validation,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Issue {
+    pub instance: Option<u64>,
+    pub contour: Option<usize>,
+    pub message: String,
+}
+#[derive(Clone, Debug)]
+pub struct Cut {
+    pub instance: u64,
+    pub contour: usize,
+    pub name: String,
+    pub path: Contour,
+    pub pierce: P,
+    pub exit: P,
+    pub depth: usize,
+    pub nominal: Polygon,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub cuts: Vec<Cut>,
+    pub issues: Vec<Issue>,
+    pub length: f64,
+}
+impl Plan {
+    pub fn valid(&self) -> bool {
+        self.issues.is_empty() && !self.cuts.is_empty()
+    }
+}
+fn issue(
+    plan: &mut Plan,
+    instance: Option<u64>,
+    contour: Option<usize>,
+    message: impl Into<String>,
+) {
+    plan.issues.push(Issue {
+        instance,
+        contour,
+        message: message.into(),
+    });
+}
+
+pub fn offset(c: &Contour, distance: f64) -> Vec<Contour> {
+    if distance.abs() < EPS {
+        return vec![c.clone()];
+    }
+    let mut pl = Polyline::<f64>::new_closed();
+    for v in &c.vertices {
+        pl.add(v.p.x, v.p.y, v.bulge);
+    }
+    let opts = PlineOffsetOptions {
+        handle_self_intersects: true,
+        pos_equal_eps: 1e-8,
+        offset_dist_eps: 1e-7,
+        ..Default::default()
+    };
+    pl.parallel_offset_opt(distance, &opts)
+        .iter()
+        .map(|p| Contour {
+            vertices: p
+                .iter_vertexes()
+                .map(|v| Vertex::new(P::new(v.x, v.y), v.bulge))
+                .collect(),
+            closed: true,
+        })
+        .collect()
+}
+fn at(c: &Contour, i: usize, t: f64) -> P {
+    let a = c.vertices[i];
+    let b = c.vertices[(i + 1) % c.vertices.len()];
+    if let Some((center, r, delta)) = geometry::arc(a.p, b.p, a.bulge) {
+        let angle = (a.p.y - center.y).atan2(a.p.x - center.x) + delta * t;
+        center + P::new(angle.cos(), angle.sin()) * r
+    } else {
+        a.p + (b.p - a.p) * t
+    }
+}
+fn start_at(c: &Contour, i: usize, t: f64) -> Contour {
+    let n = c.vertices.len();
+    let v = c.vertices[i];
+    let delta = 4. * v.bulge.atan();
+    let start = at(c, i, t);
+    let mut vertices = vec![Vertex::new(
+        start,
+        if v.bulge.abs() < EPS {
+            0.
+        } else {
+            ((1. - t) * delta / 4.).tan()
+        },
+    )];
+    for j in 1..=n {
+        let mut w = c.vertices[(i + j) % n];
+        if j == n {
+            w.bulge = if v.bulge.abs() < EPS {
+                0.
+            } else {
+                (t * delta / 4.).tan()
+            };
+        }
+        vertices.push(w);
+    }
+    Contour {
+        vertices,
+        closed: true,
+    }
+}
+fn nearest_parameter(c: &Contour, p: P) -> (usize, f64) {
+    let mut best = (0, 0.5, f64::INFINITY);
+    for i in 0..c.vertices.len() {
+        let a = c.vertices[i];
+        let b = c.vertices[(i + 1) % c.vertices.len()];
+        let t = if let Some((center, _, delta)) = geometry::arc(a.p, b.p, a.bulge) {
+            let aa = (a.p.y - center.y).atan2(a.p.x - center.x);
+            let ap = (p.y - center.y).atan2(p.x - center.x);
+            let d = if delta > 0. {
+                (ap - aa).rem_euclid(geometry::full_turn())
+            } else {
+                -(aa - ap).rem_euclid(geometry::full_turn())
+            };
+            (d / delta).clamp(0.00001, 0.99999)
+        } else {
+            let d = b.p - a.p;
+            (((p - a.p).x * d.x + (p - a.p).y * d.y) / (d.x * d.x + d.y * d.y).max(EPS))
+                .clamp(0.00001, 0.99999)
+        };
+        let distance = at(c, i, t).distance(p);
+        if distance < best.2 {
+            best = (i, t, distance);
+        }
+    }
+    (best.0, best.1)
+}
+fn lead_points(c: &Contour, input: f64, output: f64) -> (P, P) {
+    let a = c.vertices[0];
+    let b = c.vertices[1];
+    let tangent = if let Some((center, _, delta)) = geometry::arc(a.p, b.p, a.bulge) {
+        (a.p - center).perp().unit() * delta.signum()
+    } else {
+        (b.p - a.p).unit()
+    };
+    let scrap = tangent.perp();
+    (a.p + scrap * input, a.p + scrap * output)
+}
+fn lead_valid(
+    a: P,
+    b: P,
+    good: &MultiPolygon,
+    contours: &[Contour],
+    width: f64,
+    sheet: &Polygon,
+) -> bool {
+    if a.distance(b) < EPS {
+        return true;
+    }
+    let radius = width / 2.;
+    use geo::BoundingRect;
+    let rect = sheet.bounding_rect().unwrap();
+    if [a, b].iter().any(|p| {
+        p.x < rect.min().x + radius - EPS
+            || p.x > rect.max().x - radius + EPS
+            || p.y < rect.min().y + radius - EPS
+            || p.y > rect.max().y - radius + EPS
+    }) {
+        return false;
+    }
+    if geometry::point_inside(good, (a + b) * 0.5) {
+        return false;
+    }
+    if width <= EPS {
+        let swept = LineString::from(vec![(a.x, a.y), (b.x, b.y)]).buffer(1e-7);
+        return swept.intersection(good).unsigned_area() < 1e-10;
+    }
+    contours
+        .iter()
+        .all(|c| geometry::lead_distance(a, b, c) + EPS >= radius)
+}
+
+pub fn build(project: &Project) -> Plan {
+    let mut plan = Plan::default();
+    if let Err(e) = project.validate() {
+        issue(&mut plan, None, None, e.to_string());
+        return plan;
+    }
+    let enabled: Vec<_> = project.instances.iter().filter(|i| i.enabled).collect();
+    if enabled.is_empty() {
+        issue(&mut plan, None, None, "No enabled parts to cut");
+        return plan;
+    }
+    let sheet = geometry::rectangle(P::default(), P::new(project.width, project.height));
+    let usable = geometry::rectangle(
+        P::new(project.margin, project.margin),
+        P::new(
+            project.width - project.margin,
+            project.height - project.margin,
+        ),
+    );
+    if project.margin * 2. >= project.width.min(project.height) {
+        issue(&mut plan, None, None, "Margin leaves no usable sheet area");
+        return plan;
+    }
+    let mut shapes = Vec::new();
+    for i in &enabled {
+        let d = project.definition(i.definition);
+        let contours = project.contours(i);
+        if d.needs_review {
+            issue(
+                &mut plan,
+                Some(i.id),
+                None,
+                "Reload changed contours: review or clear contour overrides",
+            );
+        }
+        for (ci, c) in contours.iter().enumerate() {
+            if !c.closed {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "Open contour; join or close it in the source file",
+                );
+                continue;
+            }
+            if c.vertices.len() < 2 || c.area().abs() < EPS {
+                issue(&mut plan, Some(i.id), Some(ci), "Degenerate contour");
+                continue;
+            }
+            if !c.polygon_geo().is_valid() {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "Self-intersecting or invalid contour",
+                );
+            }
+            for (cj, other) in contours.iter().enumerate().take(ci) {
+                if c.polygon_geo()
+                    .exterior()
+                    .intersects(other.polygon_geo().exterior())
+                {
+                    issue(
+                        &mut plan,
+                        Some(i.id),
+                        Some(cj),
+                        "Contours cross or touch within this imported part",
+                    );
+                }
+            }
+        }
+        let shape = geometry::material(&contours);
+        if shape.0.is_empty() {
+            issue(
+                &mut plan,
+                Some(i.id),
+                None,
+                "Part has no closed material region",
+            );
+        }
+        if shape
+            .difference(&MultiPolygon::new(vec![usable.clone()]))
+            .unsigned_area()
+            > 1e-7
+        {
+            issue(
+                &mut plan,
+                Some(i.id),
+                None,
+                "Part violates the sheet-edge margin",
+            );
+        }
+        for k in &project.keepouts {
+            if shape
+                .intersection(&MultiPolygon::new(vec![geometry::rectangle(k.min, k.max)]))
+                .unsigned_area()
+                > 1e-7
+            {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    None,
+                    format!("Part overlaps keep-out: {}", k.name),
+                );
+            }
+        }
+        shapes.push(shape);
+    }
+    for a in 0..enabled.len() {
+        for b in 0..a {
+            let overlap = shapes[a].intersection(&shapes[b]).unsigned_area() > 1e-7;
+            let gap = Euclidean.distance(&shapes[a], &shapes[b]);
+            let curved = project
+                .contours(enabled[a])
+                .iter()
+                .chain(project.contours(enabled[b]).iter())
+                .any(|c| c.vertices.iter().any(|v| v.bulge.abs() > EPS));
+            let uncertainty = if curved { 2. * CURVE_TOL } else { 0. };
+            if overlap || gap + EPS < project.margin + uncertainty {
+                issue(
+                    &mut plan,
+                    Some(enabled[a].id),
+                    None,
+                    format!(
+                        "Overlap or insufficient gap to part #{} (measured {:.3} mm)",
+                        enabled[b].id, gap
+                    ),
+                );
+                issue(
+                    &mut plan,
+                    Some(enabled[b].id),
+                    None,
+                    format!("Overlap or insufficient gap to part #{}", enabled[a].id),
+                );
+            }
+        }
+    }
+    let good = geo::algorithm::bool_ops::unary_union(shapes.iter());
+    let nominal_contours: Vec<_> = enabled.iter().flat_map(|i| project.contours(i)).collect();
+    for (ix, i) in enabled.iter().enumerate() {
+        let d = project.definition(i.definition);
+        let contours = project.contours(i);
+        let depths = geometry::contour_depths(&contours);
+        for (ci, c) in contours.iter().enumerate() {
+            if !c.closed || c.vertices.len() < 2 || !c.polygon_geo().is_valid() {
+                continue;
+            }
+            let outer = depths[ci].is_multiple_of(2);
+            let oriented = if (c.area() < 0.) == outer {
+                c.clone()
+            } else {
+                c.reversed()
+            };
+            let paths = offset(&oriented, project.material.kerf / 2.);
+            if paths.len() != 1 {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    format!(
+                        "Kerf compensation {} this contour",
+                        if paths.is_empty() { "erases" } else { "splits" }
+                    ),
+                );
+                continue;
+            }
+            let path = &paths[0];
+            if path.vertices.len() < 2 {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "Kerf compensation produced no usable path",
+                );
+                continue;
+            }
+            let override_ = d.overrides.get(&ci);
+            let input = override_.and_then(|o| o.lead_in).unwrap_or(project.lead_in);
+            let output = override_
+                .and_then(|o| o.lead_out)
+                .unwrap_or(project.lead_out);
+            let manual = override_.and_then(|o| o.start).map(|p| {
+                Contour::polygon([p])
+                    .transformed(d.pivot, i.position, d.scale, d.mirror, d.rotation + i.angle)
+                    .vertices[0]
+                    .p
+            });
+            let mut candidates = Vec::new();
+            if let Some(p) = manual {
+                candidates.push(nearest_parameter(path, p));
+            } else {
+                let mut edges: Vec<_> = (0..path.vertices.len()).collect();
+                edges.sort_by(|a, b| {
+                    geometry::arc_length(
+                        path.vertices[*b].p,
+                        path.vertices[(*b + 1) % path.vertices.len()].p,
+                        path.vertices[*b].bulge,
+                    )
+                    .total_cmp(&geometry::arc_length(
+                        path.vertices[*a].p,
+                        path.vertices[(*a + 1) % path.vertices.len()].p,
+                        path.vertices[*a].bulge,
+                    ))
+                });
+                for t in [0.5, 0.25, 0.75] {
+                    for edge in &edges {
+                        candidates.push((*edge, t));
+                    }
+                }
+            }
+            let mut chosen = None;
+            for (edge, t) in candidates {
+                let rotated = start_at(path, edge, t);
+                let (pierce, exit) = lead_points(&rotated, input, output);
+                let start = rotated.vertices[0].p;
+                if lead_valid(
+                    pierce,
+                    start,
+                    &good,
+                    &nominal_contours,
+                    project.material.kerf,
+                    &sheet,
+                ) && lead_valid(
+                    start,
+                    exit,
+                    &good,
+                    &nominal_contours,
+                    project.material.kerf,
+                    &sheet,
+                ) {
+                    chosen = Some((rotated, pierce, exit));
+                    break;
+                }
+            }
+            let (path, pierce, exit) = if let Some(v) = chosen {
+                v
+            } else {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "No clear lead-in/out: shorten leads, change the start point or give this contour more room",
+                );
+                let path = start_at(path, 0, 0.5);
+                let (p, e) = lead_points(&path, input, output);
+                (path, p, e)
+            };
+            let swept = LineString::new(
+                path.samples(CURVE_TOL)
+                    .into_iter()
+                    .chain(std::iter::once(path.vertices[0].p))
+                    .map(Into::into)
+                    .collect(),
+            )
+            .buffer(project.material.kerf / 2.);
+            if swept
+                .difference(&MultiPolygon::new(vec![sheet.clone()]))
+                .unsigned_area()
+                > 1e-6
+            {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "Compensated cut extends beyond sheet edge",
+                );
+            }
+            // A split/erased feature can also arise from two independently offset contours meeting.
+            let own_interior = shapes[ix].buffer(-CURVE_TOL * 2.);
+            if swept.intersection(&own_interior).unsigned_area() > 0.001 {
+                issue(
+                    &mut plan,
+                    Some(i.id),
+                    Some(ci),
+                    "Kerf sweep removes retained material or invalidates a narrow feature",
+                );
+            }
+            for (j, other) in shapes.iter().enumerate() {
+                if j != ix && swept.intersection(other).unsigned_area() > 1e-7 {
+                    issue(
+                        &mut plan,
+                        Some(i.id),
+                        Some(ci),
+                        format!("Kerf sweep intersects part #{}", enabled[j].id),
+                    );
+                }
+            }
+            let mut depth = depths[ci];
+            for (j, other) in enabled.iter().enumerate() {
+                if j == ix {
+                    continue;
+                }
+                for ring in project.contours(other) {
+                    if ring.polygon_geo().contains(&c.polygon_geo()) {
+                        depth += 1;
+                    }
+                }
+            }
+            plan.cuts.push(Cut {
+                instance: i.id,
+                contour: ci,
+                name: d.name.clone(),
+                path,
+                pierce,
+                exit,
+                depth,
+                nominal: c.polygon_geo(),
+            });
+        }
+    }
+    // Strict containment defines a DAG; descending depth is a valid topological order.
+    plan.cuts.sort_by(|a, b| {
+        b.depth.cmp(&a.depth).then_with(|| {
+            a.nominal
+                .unsigned_area()
+                .total_cmp(&b.nominal.unsigned_area())
+        })
+    });
+    for a in 0..plan.cuts.len() {
+        for b in 0..a {
+            let ca = &plan.cuts[a];
+            let cb = &plan.cuts[b];
+            let la = closed_line(&ca.path);
+            let lb = closed_line(&cb.path);
+            if Euclidean.distance(&la, &lb) + EPS < project.material.kerf {
+                let id = ca.instance;
+                let ci = ca.contour;
+                issue(
+                    &mut plan,
+                    Some(id),
+                    Some(ci),
+                    "Kerf sweeps of neighbouring cutting paths overlap",
+                );
+            }
+        }
+    }
+    plan.length = plan
+        .cuts
+        .iter()
+        .map(|c| {
+            let vs = &c.path.vertices;
+            (0..vs.len())
+                .map(|i| geometry::arc_length(vs[i].p, vs[(i + 1) % vs.len()].p, vs[i].bulge))
+                .sum::<f64>()
+                + c.pierce.distance(vs[0].p)
+                + c.exit.distance(vs[0].p)
+        })
+        .sum();
+    plan
+}
+fn closed_line(c: &Contour) -> LineString {
+    LineString::new(
+        c.samples(CURVE_TOL)
+            .into_iter()
+            .chain(std::iter::once(c.vertices[0].p))
+            .map(Into::into)
+            .collect(),
+    )
+}
+fn number(v: f64) -> String {
+    let v = if v.abs() < 0.0000005 { 0. } else { v };
+    let mut s = format!("{v:.6}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
+}
+fn comment(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii() && !c.is_control() && *c != '(' && *c != ')')
+        .collect()
+}
+pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
+    if !plan.valid() {
+        bail!("DRC must pass before exporting G-code");
+    }
+    let mut out = String::new();
+    writeln!(
+        out,
+        "(Plasmanest - GRBL plasma toolpath)\n(Material: {})\n(Kerf {} mm; feed {} mm/min; pierce delay {} s)",
+        comment(&project.material.name),
+        number(project.material.kerf),
+        number(project.material.feed),
+        number(project.material.pierce_delay)
+    )?;
+    out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG91.1 (Incremental arc centres)\nG94 (Feed per minute)\nG54 (Work coordinates)\nM5 (Torch off)\n");
+    let origin = project.machine.origin;
+    for (order, c) in plan.cuts.iter().enumerate() {
+        writeln!(
+            out,
+            "\n(Cut {}: {}; instance {}; contour {}; containment depth {})",
+            order + 1,
+            comment(&c.name),
+            c.instance,
+            c.contour + 1,
+            c.depth
+        )?;
+        let p = c.pierce + origin;
+        writeln!(
+            out,
+            "G0 X{} Y{} (Move to pierce point)",
+            number(p.x),
+            number(p.y)
+        )?;
+        writeln!(
+            out,
+            "M3 S{} (Torch on)",
+            number(project.machine.torch_power)
+        )?;
+        if project.material.pierce_delay > 0. {
+            writeln!(
+                out,
+                "G4 P{} (Pierce dwell, seconds)",
+                number(project.material.pierce_delay)
+            )?;
+        }
+        let vs = &c.path.vertices;
+        let start = vs[0].p + origin;
+        if c.pierce.distance(vs[0].p) > EPS {
+            writeln!(
+                out,
+                "G1 X{} Y{} F{} (Lead in)",
+                number(start.x),
+                number(start.y),
+                number(project.material.feed)
+            )?;
+        } else {
+            writeln!(out, "F{}", number(project.material.feed))?;
+        }
+        for j in 0..vs.len() {
+            let a = vs[j];
+            let b = vs[(j + 1) % vs.len()].p;
+            let end = b + origin;
+            if let Some((center, _, _)) = geometry::arc(a.p, b, a.bulge) {
+                let ij = center - a.p;
+                writeln!(
+                    out,
+                    "{} X{} Y{} I{} J{}",
+                    if a.bulge > 0. { "G3" } else { "G2" },
+                    number(end.x),
+                    number(end.y),
+                    number(ij.x),
+                    number(ij.y)
+                )?;
+            } else {
+                writeln!(out, "G1 X{} Y{}", number(end.x), number(end.y))?;
+            }
+        }
+        if c.exit.distance(vs[0].p) > EPS {
+            let p = c.exit + origin;
+            writeln!(out, "G1 X{} Y{} (Lead out)", number(p.x), number(p.y))?;
+        }
+        out.push_str("M5 (Torch off)\n");
+    }
+    out.push_str("\nM5\nM2 (End of job)\n");
+    Ok(out)
+}

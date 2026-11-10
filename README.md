@@ -1,0 +1,65 @@
+# Plasmanest
+
+A portable Rust/egui plasma CAM application. Import parts, arrange them on a sheet, check the cutting plan, and export commented GRBL G-code. The canvas shows retained material, kerf-compensated paths, leads and optional rapid travel together.
+
+## Run
+
+Copy `dist/plasmanest` to an x86-64 Linux computer with an X11 display (or XWayland):
+
+```sh
+chmod +x plasmanest
+./plasmanest
+```
+
+The release executable is statically linked with musl. Software rendering, fonts, icons and a file browser are embedded. No Qt, GTK, OpenGL, Python, host glibc, desktop portal or external file-picker helper is required.
+
+## Use
+
+- **File → Open** loads a `.plasmanest` project or imports STL, 3MF, DXF or SVG into the current project. Projects embed geometry; source files are only needed for **Reload from disk**.
+- Set sheet dimensions, material/kerf/feed/pierce delay and default lead lengths in **Project properties**. Save named material presets with the project.
+- Select retained material on the canvas or an entry in the files list. Drag to move, use toolbar or sidebar transforms, and **Add copies** to create linked or independent instances. Linked copies share geometry, scale, mirror, manual rotation and contour settings; placement remains independent. **Unlink** preserves the current appearance.
+- **Reload from disk** replaces a definition's geometry for all linked copies without changing the import frame, pivot or transforms. Independent copies reload separately. Changed contour overrides are flagged for review.
+- **Draw keep-out** marks a rectangular used/unavailable sheet region. Keep-outs constrain placement, not rapid travel.
+- **Nest** opens the saved margin setting; **Nest** inside that window starts a cancellable ten-second search. Arbitrary angles are supported. Parts which cannot be placed are moved outside the sheet and disabled; another run retries automatic exclusions. Auto-nesting never mirrors parts.
+- **DRC** checks contours, margins, overlap, keep-outs, kerf failures and leads. Checks run after completed edits when cheap. Stale results are marked; full checks always run before export. Click issues to select affected parts.
+- **Post-process** opens the G-code save dialog after DRC passes. Output uses XY motion, millimetres, absolute positions, incremental arc centres, M3/M5 torch control and explicit pierce dwells. Containment determines cut order across the entire sheet, including nested parts.
+- **File → Save / Save as** saves the editable project. Saving G-code is separate. Unsaved projects prompt before replacement or closing.
+
+Drag empty canvas or use the middle/right mouse button to pan; wheel zooms around the pointer; **F** fits sheet and parts. **Ctrl+wheel** scales the interface. **Ctrl+O/S/N**, **Ctrl+Z/Y**, **Delete**, and **Escape** provide the usual open/save/new, undo/redo, remove and cancel actions. Toolbar icons have tooltips.
+
+## Import behaviour
+
+One file is one indivisible part. All disconnected bodies keep their relative positions.
+
+- **STL:** binary and ASCII, interpreted in mm. Project triangles onto XY/XZ/YZ and select the largest union area, retaining openings and concavities.
+- **3MF:** standard mesh resources, build items, component transforms and declared units. Required extensions/external model components are rejected rather than silently omitted.
+- **DXF:** lines, circles, arcs, lightweight/classic polylines, ellipses, B-splines and block inserts/arrays. Explicit drawing units are respected; unitless drawings default to mm. Unsupported entities or non-XY extrusion report an import error.
+- **SVG:** basic shapes, line/curve/arc paths, group transforms, internal `use` references, physical dimensions and viewBox scaling. Convert text/images, stylesheet-dependent geometry and clipping/masks to plain paths before importing. Circular arcs survive conformal transforms; other curves are approximated with a 0.01 mm target deviation. SVG's downward Y axis is converted to machine coordinates.
+
+No automatic arc fitting from mesh facets is performed. Nesting uses conservative geometry separately from the original cutting contours, with 0.1 mm coarse simplification and finer follow-up attempts. Small holes proven unable to hold another candidate are omitted only from nesting geometry. Search is heuristic and reports unplaced instances rather than declaring them impossible to fit.
+
+## Build and check
+
+```sh
+sudo apt install musl-tools
+rustup target add x86_64-unknown-linux-musl
+./scripts/build.sh
+cargo test --locked --release
+```
+
+`Cargo.lock` pins dependencies. The build script checks for both an ELF interpreter and shared-library dependencies, and writes a checksum beside `dist/plasmanest`.
+
+Headless commands use the same geometry and CAM engine as the GUI:
+
+```sh
+./dist/plasmanest --import examples/bracket.svg /tmp/bracket.plasmanest
+./dist/plasmanest --check /tmp/bracket.plasmanest
+./dist/plasmanest --export /tmp/bracket.plasmanest /tmp/bracket.nc
+./dist/plasmanest --nest /tmp/bracket.plasmanest /tmp/nested.plasmanest 10
+```
+
+The automated GUI smoke check needs Xvfb, xdotool, Python Pillow and python-xlib on the development machine only:
+
+```sh
+xvfb-run -a -s '-screen 0 1440x1000x24' python3 scripts/ui_smoke.py
+```
