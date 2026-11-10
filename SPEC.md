@@ -17,13 +17,15 @@ The plan is to make a CAM program for a plasma cutter.
 
 ## User interface and workflow
 
-Start with a blank, unsaved project and no imported files. Use one main window with a menu and icon toolbar above a central 2D canvas, an imported-files list on the left, and a properties sidebar on the right. Parts and toolpath previews share the same canvas.
+Start with a blank, unsaved project and no imported files, with sheet dimensions defaulting to 400 × 300 mm. Use one main window with a menu and icon toolbar above a central 2D canvas, an imported-files list on the left, and a properties sidebar on the right. Parts and toolpath previews share the same canvas. Default body text should be comfortably readable at 18 points; enabled toolbar icons must be bright and visibly distinct from disabled controls. Toolbar tooltips must appear when the pointer rests over them.
 
 ### Opening and saving
 
 File -> Open accepts either a saved project or an STL/3MF/DXF/SVG file. Opening a project replaces the current project; opening a geometry file imports it into the current project. File -> New starts a blank project. Before replacing a project or closing the application with unsaved changes, offer Save, Discard and Cancel; cancelling or failing to save must leave the current project open. A failed project load must also leave the current project intact.
 
 File -> Save and Save As save the project, separately from exporting G-code. Indicate unsaved changes in the window title. Geometry imports, reloads, transforms, nesting and project-setting edits update the project's unsaved state.
+
+Use native desktop file pickers: zenity is the preferred helper, with kdialog as a fallback. Support selecting multiple geometry files for import. Do not use a custom in-canvas file browser. Keep helper execution asynchronous so the application can continue to process window events.
 
 ### Selection, placement and properties
 
@@ -40,6 +42,8 @@ With no part selected, show project properties in the right sidebar: sheet dimen
 ### Nesting, checking and export
 
 Choosing Auto-nest from the menu or toolbar opens a small popover containing the remembered margin in millimetres and a Nest button. Opening the popover does not start rearranging parts. Clicking Nest starts the search; show progress and cancellation while keeping the interface responsive. Apply the resulting placements and show excluded parts in the off-sheet staging area.
+
+During nesting, show elapsed/search-budget time, the current stage, the best number of placed parts, occupied rectangle dimensions and material density. Produce a fast initial arrangement for the whole job before spending time on detailed orientations or no-fit geometry. Bound work per part so an early complex part cannot consume the entire search budget and cause untouched parts to be disabled. Keep the best complete arrangement when later attempts time out.
 
 Provide a DRC toolbar button to explicitly run the full checks. Show the latest check status and issues without replacing the canvas; selecting an issue highlights the affected geometry and part. Cheap checks also run automatically after completed operations, as described in the DRC section.
 
@@ -133,3 +137,5 @@ Cache which part types can potentially fit each hole, taking rotation restrictio
 ### Cutting validation
 
 Validate the final arrangement against the original geometry, actual kerf-compensated paths and lead geometry as part of DRC. Repair or reject placements where the cutting paths or leads conflict with retained material, neighbouring cuts or sheet edges. Generate cut-order dependencies from containment across the entire arranged sheet: a nested part's internal cuts precede its outline, which precedes the enclosing hole boundary, and so on outward.
+
+Use robust polygon offsetting for contours made entirely of straight mesh segments; use the arc-preserving offsetter for contours with analytic arcs. Dense near-collinear mesh edges must not produce false split-contour errors.

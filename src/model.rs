@@ -93,8 +93,8 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             version: 1,
-            width: 1000.0,
-            height: 500.0,
+            width: 400.0,
+            height: 300.0,
             margin: 5.0,
             lead_in: 3.0,
             lead_out: 0.0,

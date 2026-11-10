@@ -20,39 +20,52 @@ pub enum Icon {
     Redo,
 }
 pub fn button(ui: &mut Ui, icon: Icon, label: &str, tooltip: &str, enabled: bool) -> Response {
+    let font = egui::FontId::proportional(17.);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.into(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
     let width = if label.is_empty() {
-        30.
+        36.
     } else {
-        36. + label.len() as f32 * 7.
+        42. + text_width
     };
+    let enabled = enabled && ui.is_enabled();
     let response = ui
         .add_enabled_ui(enabled, |ui| {
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.), Sense::click());
             let fill = if response.hovered() {
-                ui.visuals().widgets.hovered.bg_fill
+                Color32::from_rgb(65, 89, 105)
             } else {
-                ui.visuals().widgets.inactive.weak_bg_fill
+                if enabled {
+                    Color32::from_rgb(43, 58, 70)
+                } else {
+                    Color32::from_rgb(25, 31, 37)
+                }
             };
             ui.painter().rect_filled(rect, 4., fill);
             let color = if enabled {
-                ui.visuals().text_color()
+                Color32::from_rgb(234, 244, 250)
             } else {
-                ui.visuals().weak_text_color()
+                Color32::from_rgb(88, 102, 113)
             };
-            paint(ui.painter(), icon, rect.min + Vec2::new(7., 7.), 16., color);
+            paint(ui.painter(), icon, rect.min + Vec2::new(8., 8.), 20., color);
             if !label.is_empty() {
                 ui.painter().text(
-                    rect.min + Vec2::new(29., 15.),
+                    rect.min + Vec2::new(34., 18.),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    egui::FontId::proportional(13.),
+                    font,
                     color,
                 );
             }
             response
         })
         .inner;
-    response.on_hover_text(tooltip)
+    response
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
 }
 pub fn paint(p: &egui::Painter, icon: Icon, origin: Pos2, size: f32, color: Color32) {
     let pt = |x: f32, y: f32| origin + Vec2::new(x, y) * (size / 16.);

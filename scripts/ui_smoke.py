@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 from Xlib import X, display, protocol
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,12 +28,15 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
     project = temporary / "job.plasmanest"
     output = temporary / "job.nc"
     log = open(ARTIFACTS / "stderr.log", "w+")
-    process = subprocess.Popen([str(BINARY)], stderr=log, stdout=log)
+    env = dict(os.environ, GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_USE_PORTAL="0",
+               DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(temporary / "no-session-bus"),
+               XDG_CONFIG_HOME=str(temporary / "config"), XDG_DATA_HOME=str(temporary / "data"))
+    process = subprocess.Popen([str(BINARY)], stderr=log, stdout=log, env=env)
     window = None
 
-    def screenshot(name):
+    def screenshot(name, whole_desktop=False):
         d = display.Display()
-        w = d.create_resource_object("window", int(window))
+        w = d.screen().root if whole_desktop else d.create_resource_object("window", int(window))
         g = w.get_geometry()
         raw = w.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF)
         image = Image.frombytes("RGB", (g.width, g.height), raw.data, "raw", "BGRX")
@@ -59,10 +62,30 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         command("key", "--clearmodifiers", keys)
         time.sleep(0.2)
 
+    def native_dialogs():
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name",
+                                 "^(Open project or import parts|Save Plasmanest project|Save GRBL G-code)$"],
+                                capture_output=True, text=True)
+        return result.stdout.strip().splitlines()
+
     def enter_path(path):
+        wait(lambda: bool(native_dialogs()), "Native file picker did not appear")
+        picker = native_dialogs()[0]
+        command("windowfocus", picker)
+        key("ctrl+l")
         key("ctrl+a")
-        command("type", "--clearmodifiers", "--delay", 1, str(path))
+        # Paste atomically so GTK filename completion cannot rewrite a suffix
+        # halfway through simulated per-character typing.
+        subprocess.run(["xclip", "-selection", "clipboard"], input=str(path), text=True, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        key("ctrl+v")
         key("Return")
+        time.sleep(0.3)
+        if native_dialogs():
+            key("Return")
+        wait(lambda: not native_dialogs(), "Native file picker did not accept the filename")
+        command("windowfocus", window)
+        time.sleep(0.2)
 
     def saved_count(count):
         try:
@@ -76,8 +99,7 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         time.sleep(0.6)
         screenshot("01-blank.png")
 
-        # Open dialog starts with the path input focused, including on desktops
-        # without portals, zenity, kdialog or installed GUI libraries.
+        # Exercise the actual native helper rather than an application file browser.
         key("ctrl+o")
         enter_path(source)
         wait(lambda: "*" in command("getwindowname", window), "Geometry was not imported")
@@ -88,29 +110,54 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         p = json.loads(project.read_text())
         assert any(v["bulge"] for c in p["definitions"][0]["contours"] for v in c["vertices"])
 
-        click(100, 125)  # first imported file
-        click(518, 16)   # copies toolbar
+        assert p["width"] == 400 and p["height"] == 300
+        before_pan = screenshot("01-before-pan.png")
+        command("mousemove", "--window", window, 750, 400, "mousedown", 3)
+        time.sleep(0.1)
+        command("mousemove", "--window", window, 780, 420)
+        time.sleep(0.1)
+        command("mousemove", "--window", window, 810, 440)
+        time.sleep(0.2)
+        held = screenshot("01-pan-held.png")
+        time.sleep(0.4)
+        still = screenshot("01-pan-still.png")
+        canvas_box = (220, 110, 900, 870)
+        assert ImageChops.difference(held.crop(canvas_box), still.crop(canvas_box)).getbbox() is None, "Pan snapped back while stationary"
+        assert ImageChops.difference(before_pan.crop(canvas_box), still.crop(canvas_box)).getbbox() is not None, "Pan did not move the canvas"
+        command("mouseup", 3)
+        time.sleep(0.2)
+        released = screenshot("01-pan-released.png")
+        assert ImageChops.difference(still.crop(canvas_box), released.crop(canvas_box)).getbbox() is None, "Pan snapped back on release"
+        command("mousemove", "--window", window, 675, 20)
+        time.sleep(0.15)
+        no_tip = screenshot("01-before-tooltip.png")
+        time.sleep(0.7)
+        tip = screenshot("01-tooltip.png")
+        assert ImageChops.difference(no_tip.crop((640, 40, 980, 100)), tip.crop((640, 40, 980, 100))).getbbox() is not None, "Toolbar tooltip did not appear"
+
+        click(100, 143)  # first imported file
+        click(585, 20)   # copies toolbar
         screenshot("02-copy-dialog.png")
-        click(500, 514)  # Add copies (linked by default)
+        click(470, 534)  # Add copies (linked by default)
         key("ctrl+s")
         wait(lambda: saved_count(2), "Linked copy was not created")
         p = json.loads(project.read_text())
         assert len(p["definitions"]) == 1
         assert p["instances"][0]["definition"] == p["instances"][1]["definition"]
 
-        click(478, 16)   # shared mirror
+        click(541, 20)   # shared mirror
         key("ctrl+s")
         wait(lambda: json.loads(project.read_text())["definitions"][0]["mirror"], "Mirror did not apply")
 
-        click(518, 16)
-        click(475, 492)  # independent radio
-        click(500, 514)
+        click(585, 20)
+        click(430, 501)  # independent radio
+        click(470, 534)
         key("ctrl+s")
         wait(lambda: saved_count(3), "Independent copy was not created")
         p = json.loads(project.read_text())
         assert len(p["definitions"]) == 2
         independent_id = p["instances"][2]["definition"]
-        click(478, 16)
+        click(541, 20)
         key("ctrl+s")
         p = json.loads(project.read_text())
         assert not p["definitions"][0]["mirror"]
@@ -125,9 +172,11 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         time.sleep(0.6)
         screenshot("03-project-opened.png")
 
-        click(660, 16)   # Nest settings
-        click(580, 200)  # actual Nest action
-        time.sleep(11)
+        click(750, 20)   # Nest settings
+        click(580, 270)  # actual Nest action
+        time.sleep(0.7)
+        screenshot("04-nesting-progress.png")
+        time.sleep(10.3)
         key("ctrl+s")
         wait(lambda: saved_count(3), "Nesting did not retain requested instances")
         p = json.loads(project.read_text())
@@ -136,9 +185,9 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         subprocess.run([str(BINARY), "--check", str(project)], check=True)
         screenshot("04-arranged.png")
 
-        click(825, 16)   # Post-process validates and then opens Save G-code
+        click(950, 20)   # Post-process validates and then opens Save G-code
         time.sleep(1)
-        screenshot("05-gcode-save.png")
+        screenshot("05-gcode-save.png", whole_desktop=True)
         enter_path(output)
         wait(output.exists, "G-code was not written")
         code = output.read_text()
@@ -153,8 +202,8 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         enter_path(project)
         wait(lambda: command("getwindowname", window).startswith("job.plasmanest"), "Saved project did not reopen")
 
-        click(100, 125)
-        click(478, 16)
+        click(100, 143)
+        click(541, 20)
         wait(lambda: "*" in command("getwindowname", window), "Edit did not mark project unsaved")
         key("ctrl+n")
         screenshot("06-unsaved-confirmation.png")
@@ -174,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         process.wait(timeout=5)
         d.close()
         assert process.returncode == 0, (ARTIFACTS / "stderr.log").read_text()
-        print("GUI smoke passed: import, save/open, linked/independent copies, transforms, nesting, DRC, arc G-code export, unsaved confirmation and close")
+        print("GUI smoke passed: import, save/open, linked/independent copies, transforms, persistent panning, tooltips, nesting progress, DRC, native save/open, arc G-code export, unsaved confirmation and close")
     except Exception:
         if window and process.poll() is None:
             screenshot("failure.png")

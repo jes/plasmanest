@@ -24,6 +24,12 @@ pub struct Progress {
     pub placed: usize,
     pub total: usize,
     pub area: f64,
+    pub width: f64,
+    pub height: f64,
+    pub utilization: f64,
+    pub elapsed: f64,
+    pub fraction: f32,
+    pub phase: String,
 }
 #[derive(Clone, Debug)]
 pub struct NestResult {
@@ -32,6 +38,9 @@ pub struct NestResult {
     pub placed: usize,
     pub total: usize,
     pub area: f64,
+    pub width: f64,
+    pub height: f64,
+    pub material_area: f64,
     pub cancelled: bool,
 }
 #[derive(Clone)]
@@ -65,27 +74,23 @@ fn conservative(m: &MultiPolygon, tolerance: f64, minimum_area: f64) -> MultiPol
                 .collect(),
         );
     }
-    let simplified = filled.simplify(tolerance / 2.);
+    use geo::algorithm::buffer::{BufferStyle, LineJoin};
+    let simplified = filled.simplify(tolerance * 0.45);
+    let expanded = simplified
+        .buffer_with_style(BufferStyle::new(tolerance * 0.5).line_join(LineJoin::Miter(0.1)));
+    if vertices(&expanded) < vertices(&filled)
+        && filled.difference(&expanded).unsigned_area() < 1e-8
+    {
+        return expanded;
+    }
     let enclosing = filled.union(&simplified);
-    let hull = filled.convex_hull();
-    let hull_multi = MultiPolygon::new(vec![hull]);
-    let candidate = if hull_multi
-        .difference(&filled.buffer(tolerance))
-        .unsigned_area()
-        < 1e-8
-    {
-        hull_multi
-    } else {
+    if vertices(&enclosing) < vertices(&filled) {
         enclosing
-    };
-    if vertices(&candidate) < vertices(&filled)
-        && filled.difference(&candidate).unsigned_area() < 1e-8
-    {
-        candidate
     } else {
         filled
     }
 }
+
 fn convex_parts(m: &MultiPolygon) -> Vec<Polygon> {
     let mut parts = Vec::new();
     for p in &m.0 {
@@ -96,30 +101,61 @@ fn convex_parts(m: &MultiPolygon) -> Vec<Polygon> {
         }
         parts.extend(p.earcut_triangles().iter().map(|t| t.to_polygon()));
     }
-    // Merge adjacent triangles when their union is convex. Fewer pieces make
-    // configuration-space construction much cheaper for complex silhouettes.
-    if parts.len() < 400 {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            'outer: for a in 0..parts.len() {
-                for b in 0..a {
-                    let sum = parts[a].unsigned_area() + parts[b].unsigned_area();
-                    let hull =
-                        MultiPolygon::new(vec![parts[a].clone(), parts[b].clone()]).convex_hull();
-                    if (hull.unsigned_area() - sum).abs() < 1e-7 {
-                        parts[b] = hull;
-                        parts.swap_remove(a);
-                        changed = true;
-                        break 'outer;
-                    }
+    // Only adjacent pieces can be merged; searching every pair was cubic
+    // on mesh outlines and could overrun the entire search time budget.
+    for _ in 0..8 {
+        let mut edges = HashMap::new();
+        let mut pairs = Vec::new();
+        for (index, p) in parts.iter().enumerate() {
+            for edge in p.exterior().0.windows(2) {
+                let a = (
+                    (edge[0].x * 1e6).round() as i64,
+                    (edge[0].y * 1e6).round() as i64,
+                );
+                let b = (
+                    (edge[1].x * 1e6).round() as i64,
+                    (edge[1].y * 1e6).round() as i64,
+                );
+                let key = if a < b { (a, b) } else { (b, a) };
+                if let Some(other) = edges.insert(key, index) {
+                    pairs.push((other, index));
                 }
             }
         }
+        let mut removed = vec![false; parts.len()];
+        let mut merged = false;
+        for (a, b) in pairs {
+            if removed[a] || removed[b] {
+                continue;
+            }
+            let hull = MultiPolygon::new(vec![parts[a].clone(), parts[b].clone()]).convex_hull();
+            let sum = parts[a].unsigned_area() + parts[b].unsigned_area();
+            if (hull.unsigned_area() - sum).abs() < 1e-7 {
+                parts[a] = hull;
+                removed[b] = true;
+                merged = true;
+            }
+        }
+        if !merged {
+            break;
+        }
+        parts = parts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!removed[i]).then_some(p))
+            .collect();
     }
     parts
 }
+
 fn no_fit(a: &[Polygon], b: &[Polygon], cancel: &AtomicBool, deadline: Instant) -> MultiPolygon {
+    // A conservative hull is a bounded-cost fallback for unusually complex
+    // pairs. It may miss an interlocking fit but cannot introduce a collision.
+    if a.len().saturating_mul(b.len()) > 4096 {
+        let ah = MultiPolygon::new(a.to_vec()).convex_hull();
+        let bh = MultiPolygon::new(b.to_vec()).convex_hull();
+        return no_fit(&[ah], &[bh], cancel, deadline);
+    }
     let mut sums = Vec::new();
     for p in a {
         for q in b {
@@ -166,6 +202,166 @@ fn placement_score(placed: &[Placed], shape: &Shape, p: P, project: &Project) ->
 type ShapeKey = (u64, i32, bool);
 type NfpKey = (ShapeKey, ShapeKey);
 
+fn seed_layout(
+    project: &Project,
+    active: &[Instance],
+    base: &HashMap<u64, MultiPolygon>,
+    edge: f64,
+    gap: f64,
+    cancel: &AtomicBool,
+) -> Vec<Instance> {
+    use geo::MapCoords;
+    let mut order = active.to_vec();
+    order.sort_by(|a, b| {
+        let (am, ax) = geometry::bounds(&base[&a.id]);
+        let (bm, bx) = geometry::bounds(&base[&b.id]);
+        (bx.y - bm.y).total_cmp(&(ax.y - am.y))
+    });
+    let mut boxes: Vec<(P, P)> = Vec::new();
+    let mut result = Vec::new();
+    for mut i in order {
+        let mut best_position = None;
+        let mut score = f64::INFINITY;
+        for angle in [i.angle, 0., 90., 180., 270.] {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let shape = base[&i.id].map_coords(|p| P::from(p).rotate(angle.to_radians()).into());
+            let (min, max) = geometry::bounds(&shape);
+            let size = max - min;
+            let mut xs = vec![edge];
+            let mut ys = vec![edge];
+            for (_, b) in &boxes {
+                xs.push(b.x + gap);
+                ys.push(b.y + gap);
+            }
+            for k in &project.keepouts {
+                xs.push(k.max.x + gap);
+                ys.push(k.max.y + gap);
+            }
+            for x in &xs {
+                for y in &ys {
+                    let a = P::new(*x, *y);
+                    let b = a + size;
+                    if b.x > project.width - edge || b.y > project.height - edge {
+                        continue;
+                    }
+                    if boxes.iter().any(|(c, d)| {
+                        a.x < d.x + gap - EPSILON
+                            && b.x > c.x - gap + EPSILON
+                            && a.y < d.y + gap - EPSILON
+                            && b.y > c.y - gap + EPSILON
+                    }) {
+                        continue;
+                    }
+                    if project
+                        .keepouts
+                        .iter()
+                        .any(|k| a.x < k.max.x && b.x > k.min.x && a.y < k.max.y && b.y > k.min.y)
+                    {
+                        continue;
+                    }
+                    let extent = boxes
+                        .iter()
+                        .fold(b, |p, (_, q)| P::new(p.x.max(q.x), p.y.max(q.y)));
+                    let value = extent.x * extent.y
+                        - 0.08
+                            * ((project.width - extent.x) * project.height)
+                                .max((project.height - extent.y) * project.width);
+                    if value < score {
+                        score = value;
+                        best_position = Some((a - min, angle, a, b));
+                    }
+                }
+            }
+        }
+        if let Some((position, angle, a, b)) = best_position {
+            i.position = position;
+            i.angle = angle;
+            i.enabled = true;
+            i.auto_excluded = false;
+            boxes.push((a, b));
+        } else {
+            i.enabled = false;
+            i.auto_excluded = true;
+        }
+        result.push(i);
+    }
+    result
+}
+const EPSILON: f64 = 1e-6;
+fn store_best(project: &Project, mut result: Vec<Instance>, best: &mut NestResult) {
+    let placed = result.iter().filter(|i| i.enabled).count();
+    let mut max = P::default();
+    let mut material_area = 0.;
+    for i in result.iter().filter(|i| i.enabled) {
+        let shape = project.shape(i);
+        material_area += shape.unsigned_area();
+        let (_, b) = geometry::bounds(&shape);
+        max.x = max.x.max(b.x);
+        max.y = max.y.max(b.y);
+    }
+    let area = max.x * max.y;
+    if placed < best.placed || (placed == best.placed && area >= best.area) {
+        return;
+    }
+    let mut y = project.margin;
+    for i in result.iter_mut().filter(|i| !i.enabled) {
+        let (a, b) = geometry::bounds(&project.shape(i));
+        i.position = i.position + P::new(project.width + 20. - a.x, y - a.y);
+        i.auto_excluded = true;
+        y += b.y - a.y + 10.;
+    }
+    result.extend(
+        project
+            .instances
+            .iter()
+            .filter(|i| !i.enabled && !i.auto_excluded)
+            .cloned(),
+    );
+    result.sort_by_key(|i| {
+        project
+            .instances
+            .iter()
+            .position(|o| o.id == i.id)
+            .unwrap_or(usize::MAX)
+    });
+    best.instances = result;
+    best.placed = placed;
+    best.area = area;
+    best.width = max.x;
+    best.height = max.y;
+    best.material_area = material_area;
+}
+fn report(
+    tx: &Option<Sender<Progress>>,
+    started: Instant,
+    seconds: f64,
+    best: &NestResult,
+    attempt: usize,
+    phase: String,
+) {
+    if let Some(tx) = tx {
+        let elapsed = started.elapsed().as_secs_f64();
+        let _ = tx.send(Progress {
+            attempt,
+            placed: best.placed,
+            total: best.total,
+            area: best.area,
+            width: best.width,
+            height: best.height,
+            utilization: if best.area > 0. && best.area.is_finite() {
+                best.material_area / best.area * 100.
+            } else {
+                0.
+            },
+            elapsed,
+            fraction: (elapsed / seconds.max(0.1)).clamp(0., 1.) as f32,
+            phase,
+        });
+    }
+}
+
 pub fn nest(
     project: &Project,
     seconds: f64,
@@ -187,6 +383,9 @@ pub fn nest(
         placed: 0,
         total,
         area: f64::INFINITY,
+        width: 0.,
+        height: 0.,
+        material_area: 0.,
         cancelled: false,
     };
     if project.validate().is_err()
@@ -213,16 +412,34 @@ pub fn nest(
     let edge = project.margin.max(project.material.kerf + largest_lead) + CURVE_TOL * 2.;
     let mut shape_cache: HashMap<ShapeKey, Shape> = HashMap::new();
     let mut nfp_cache: HashMap<NfpKey, MultiPolygon> = HashMap::new();
+    let mut base = HashMap::new();
+    let mut areas = HashMap::new();
+    for instance in &active {
+        let mut i = instance.clone();
+        i.position = P::default();
+        i.angle = 0.;
+        let shape = project.shape(&i);
+        areas.insert(i.id, shape.unsigned_area());
+        base.insert(i.id, shape);
+    }
+    // First produce a usable layout for the whole job, before spending time
+    // refining orientations or computing expensive no-fit polygons.
+    let seed = seed_layout(project, &active, &base, edge, gap, &cancel);
+    store_best(project, seed, &mut best);
     let mut attempt = 0usize;
+    report(
+        &progress,
+        started,
+        seconds,
+        &best,
+        0,
+        "Initial layout complete".into(),
+    );
+
     let mut random = 0x9e3779b97f4a7c15u64;
     while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         let mut order = active.clone();
-        order.sort_by(|a, b| {
-            project
-                .shape(b)
-                .unsigned_area()
-                .total_cmp(&project.shape(a).unsigned_area())
-        });
+        order.sort_by(|a, b| areas[&b.id].total_cmp(&areas[&a.id]));
         if attempt > 0 {
             for j in (1..order.len()).rev() {
                 random ^= random << 13;
@@ -239,52 +456,84 @@ pub fn nest(
         let mut unplaced = Vec::new();
         for mut instance in order {
             if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                instance.enabled = false;
+                instance.auto_excluded = true;
                 unplaced.push(instance);
                 continue;
             }
-            let mut angles = vec![0., 90., 180., 270., instance.angle];
-            // Also align actual edges with the sheet. This includes arbitrary
-            // orientations from the source without restricting the UI to a grid.
+            let part_started = Instant::now();
+            let remaining = total.saturating_sub(placed.len() + unplaced.len()).max(1);
+            let part_budget = deadline
+                .saturating_duration_since(part_started)
+                .div_f64(remaining as f64);
+            report(
+                &progress,
+                started,
+                seconds,
+                &best,
+                attempt,
+                format!("Trying {}", project.definition(instance.definition).name),
+            );
             let d = project.definition(instance.definition);
-            for c in &d.contours {
-                for (a, b) in c
-                    .vertices
+            let mut angles = vec![instance.angle, 0., 90., 180., 270.];
+            if attempt > 0 {
+                let offset = (attempt as f64 * 13.750987).rem_euclid(90.);
+                for angle in [0., 90., 180., 270.] {
+                    angles.push(angle + offset);
+                }
+                let mut edges: Vec<_> = d
+                    .contours
                     .iter()
-                    .zip(c.vertices.iter().cycle().skip(1))
-                    .take(c.vertices.len())
-                {
-                    if a.bulge.abs() < 1e-9 {
+                    .flat_map(|c| {
+                        c.vertices
+                            .iter()
+                            .zip(c.vertices.iter().cycle().skip(1))
+                            .take(c.vertices.len())
+                    })
+                    .filter(|(a, _)| a.bulge.abs() < 1e-9)
+                    .map(|(a, b)| {
                         let v = b.p - a.p;
-                        let base = -(v.y.atan2(if d.mirror { -v.x } else { v.x }).to_degrees()
-                            + d.rotation);
-                        angles.push(base.rem_euclid(360.));
-                        angles.push((base + 90.).rem_euclid(360.));
+                        (
+                            v.norm(),
+                            (-(v.y.atan2(if d.mirror { -v.x } else { v.x }).to_degrees()
+                                + d.rotation))
+                                .rem_euclid(180.),
+                        )
+                    })
+                    .collect();
+                edges.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (_, angle) in edges {
+                    if !angles.iter().any(|a| (*a - angle).abs() < 2.) {
+                        angles.push(angle);
+                    }
+                    if angles.len() >= 12 {
+                        break;
                     }
                 }
             }
-            if attempt > 0 {
-                let step = if fine { 5.0 } else { 15.0 };
-                let offset = (attempt as f64 * 2.399963229728653).rem_euclid(step);
-                for n in 0..(360.0 / step) as usize {
-                    angles.push(n as f64 * step + offset);
+            let mut unique: Vec<f64> = Vec::new();
+            for angle in angles {
+                if !unique.iter().any(|a| (*a - angle).abs() < 0.01) {
+                    unique.push(angle);
                 }
             }
-            angles.sort_by(f64::total_cmp);
-            angles.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            let angles = unique;
+            let part_deadline = (part_started + part_budget).min(deadline);
             let mut best_place = None;
             let mut best_score = f64::INFINITY;
             for angle in angles {
-                if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                if cancel.load(Ordering::Relaxed) || Instant::now() > part_deadline {
                     break;
                 }
                 let key = (instance.definition, (angle * 1000.).round() as i32, fine);
                 let shape = shape_cache
                     .entry(key)
                     .or_insert_with(|| {
-                        let mut normalized = instance.clone();
-                        normalized.position = P::default();
-                        normalized.angle = angle;
-                        let geometry = project.shape(&normalized);
+                        use geo::MapCoords;
+                        let geometry = base[&instance.id].map_coords(|p| {
+                            let q = P::from(p).rotate(angle.to_radians());
+                            q.into()
+                        });
                         let proxy = conservative(&geometry, if fine { 0.01 } else { 0.1 }, minimum)
                             .buffer(gap / 2.);
                         let convex = convex_parts(&proxy);
@@ -321,8 +570,13 @@ pub fn nest(
                     let nfp = if let Some(cached) = nfp_cache.get(&cachekey) {
                         cached.clone()
                     } else {
-                        let nfp = no_fit(&obstacle.shape.convex, &shape.convex, &cancel, deadline);
-                        if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                        let nfp = no_fit(
+                            &obstacle.shape.convex,
+                            &shape.convex,
+                            &cancel,
+                            part_deadline,
+                        );
+                        if cancel.load(Ordering::Relaxed) || Instant::now() > part_deadline {
                             break;
                         }
                         nfp_cache.insert(cachekey, nfp.clone());
@@ -330,14 +584,14 @@ pub fn nest(
                     };
                     forbidden.push(geometry::translated(&nfp, obstacle.instance.position));
                 }
-                if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                if cancel.load(Ordering::Relaxed) || Instant::now() > part_deadline {
                     break;
                 }
                 for keepout in &project.keepouts {
                     let p = geometry::rectangle(keepout.min, keepout.max);
-                    forbidden.push(no_fit(&[p], &shape.convex, &cancel, deadline));
+                    forbidden.push(no_fit(&[p], &shape.convex, &cancel, part_deadline));
                 }
-                if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                if cancel.load(Ordering::Relaxed) || Instant::now() > part_deadline {
                     break;
                 }
                 let blocked = geo::algorithm::bool_ops::unary_union(forbidden.iter());
@@ -383,50 +637,24 @@ pub fn nest(
                 instance.auto_excluded = false;
                 placed.push(Placed { instance, shape });
             } else {
+                instance.enabled = false;
+                instance.auto_excluded = true;
                 unplaced.push(instance);
             }
         }
-        let (area, _, _) = envelope(&placed, None);
-        if placed.len() > best.placed || (placed.len() == best.placed && area < best.area) {
-            let mut result: Vec<_> = project
-                .instances
-                .iter()
-                .filter(|i| !i.enabled && !i.auto_excluded)
-                .cloned()
-                .collect();
-            result.extend(placed.iter().map(|p| p.instance.clone()));
-            let mut y = project.margin;
-            for mut i in unplaced {
-                let (a, b) = geometry::bounds(&project.shape(&i));
-                let size = b - a;
-                i.position = i.position + P::new(project.width + 20. - a.x, y - a.y);
-                i.enabled = false;
-                i.auto_excluded = true;
-                y += size.y + 10.;
-                result.push(i);
-            }
-            // Maintain stable list ordering even though placement order changes.
-            result.sort_by_key(|i| {
-                project
-                    .instances
-                    .iter()
-                    .position(|o| o.id == i.id)
-                    .unwrap_or(usize::MAX)
-            });
-            best.instances = result;
-            best.placed = placed.len();
-            best.area = area;
-        }
+        let mut result: Vec<_> = placed.into_iter().map(|p| p.instance).collect();
+        result.extend(unplaced);
+        store_best(project, result, &mut best);
         attempt += 1;
         best.attempts = attempt;
-        if let Some(tx) = &progress {
-            let _ = tx.send(Progress {
-                attempt,
-                placed: best.placed,
-                total,
-                area: best.area,
-            });
-        }
+        report(
+            &progress,
+            started,
+            seconds,
+            &best,
+            attempt,
+            "Improving compactness".into(),
+        );
         // Prevent unbounded cache growth during a long run with many rotations.
         if nfp_cache.len() > 5000 {
             nfp_cache.clear();

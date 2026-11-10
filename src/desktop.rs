@@ -141,6 +141,25 @@ pub fn run(mut draw: impl FnMut(&mut egui::Ui, bool) -> bool) -> Result<()> {
         .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
         .reply()?;
     let ctx = egui::Context::default();
+    ctx.global_style_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(18.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(15.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(23.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(17.));
+        style.spacing.interact_size.y = 28.;
+        style.interaction.tooltip_delay = 0.35;
+    });
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("native_window"), window));
     ctx.set_pixels_per_point(1.0);
     let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
@@ -158,6 +177,7 @@ pub fn run(mut draw: impl FnMut(&mut egui::Ui, bool) -> bool) -> Result<()> {
     let mut previous_shapes = Vec::new();
     let mut previous_size = (0, 0);
     let mut exposed = true;
+    let mut last_input_scale = 1.0;
     while !quit {
         let frame_start = Instant::now();
         let pixels_per_point = ctx
@@ -378,11 +398,14 @@ pub fn run(mut draw: impl FnMut(&mut egui::Ui, bool) -> bool) -> Result<()> {
         input.focused = focused && !quit;
         current_modifiers = input.modifiers;
         // Zoom can change while the physical mouse is stationary.
-        if let Some(pointer) = pointer_position {
+        if let Some(pointer) = pointer_position
+            && pixels_per_point != last_input_scale
+        {
             input
                 .events
                 .push(InputEvent::PointerMoved(pointer / pixels_per_point));
         }
+        last_input_scale = pixels_per_point;
         input
             .viewports
             .entry(egui::ViewportId::ROOT)

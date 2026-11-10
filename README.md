@@ -11,16 +11,16 @@ chmod +x plasmanest
 ./plasmanest
 ```
 
-The release executable is statically linked with musl. Software rendering, fonts, icons and a file browser are embedded. No Qt, GTK, OpenGL, Python, host glibc, desktop portal or external file-picker helper is required.
+The release executable is statically linked with musl. Software rendering, larger default fonts and toolbar icons are embedded. Native file dialogs use **zenity**, with **kdialog** as a fallback; install one if your desktop does not already provide it. The application itself does not link Qt, GTK, OpenGL or host glibc and does not require Python.
 
 ## Use
 
 - **File → Open** loads a `.plasmanest` project or imports STL, 3MF, DXF or SVG into the current project. Projects embed geometry; source files are only needed for **Reload from disk**.
-- Set sheet dimensions, material/kerf/feed/pierce delay and default lead lengths in **Project properties**. Save named material presets with the project.
+- New projects start with a **400 × 300 mm** sheet. Set dimensions, material/kerf/feed/pierce delay and default lead lengths in **Project properties**. Save named material presets with the project.
 - Select retained material on the canvas or an entry in the files list. Drag to move, use toolbar or sidebar transforms, and **Add copies** to create linked or independent instances. Linked copies share geometry, scale, mirror, manual rotation and contour settings; placement remains independent. **Unlink** preserves the current appearance.
 - **Reload from disk** replaces a definition's geometry for all linked copies without changing the import frame, pivot or transforms. Independent copies reload separately. Changed contour overrides are flagged for review.
 - **Draw keep-out** marks a rectangular used/unavailable sheet region. Keep-outs constrain placement, not rapid travel.
-- **Nest** opens the saved margin setting; **Nest** inside that window starts a cancellable ten-second search. Arbitrary angles are supported. Parts which cannot be placed are moved outside the sheet and disabled; another run retries automatic exclusions. Auto-nesting never mirrors parts.
+- **Nest** opens the saved margin setting; **Nest** inside that window starts a cancellable ten-second search. A quick initial layout gives every part a placement attempt before refinement. Progress shows the best part count, occupied rectangle, material density, elapsed time and current search stage. Arbitrary angles are supported. Parts which cannot be placed are moved outside the sheet and disabled; another run retries automatic exclusions. Auto-nesting never mirrors parts.
 - **DRC** checks contours, margins, overlap, keep-outs, kerf failures and leads. Checks run after completed edits when cheap. Stale results are marked; full checks always run before export. Click issues to select affected parts.
 - **Post-process** opens the G-code save dialog after DRC passes. Output uses XY motion, millimetres, absolute positions, incremental arc centres, M3/M5 torch control and explicit pierce dwells. Containment determines cut order across the entire sheet, including nested parts.
 - **File → Save / Save as** saves the editable project. Saving G-code is separate. Unsaved projects prompt before replacement or closing.
@@ -58,8 +58,10 @@ Headless commands use the same geometry and CAM engine as the GUI:
 ./dist/plasmanest --nest /tmp/bracket.plasmanest /tmp/nested.plasmanest 10
 ```
 
-The automated GUI smoke check needs Xvfb, xdotool, Python Pillow and python-xlib on the development machine only:
+The automated GUI smoke check needs Xvfb, xdotool, xclip, zenity, Python Pillow and python-xlib on the development machine only:
 
 ```sh
 xvfb-run -a -s '-screen 0 1440x1000x24' python3 scripts/ui_smoke.py
 ```
+
+Use synthetic inputs for repository test fixtures. Private CAD files may be used for local validation, but their names, paths, metadata, geometry and derived artifacts must stay out of source and git history.

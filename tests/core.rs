@@ -479,3 +479,61 @@ fn scaled_svg_ellipse_is_approximated_in_final_physical_units() {
         assert!(Euclidean.distance(&point, polygon.exterior()) <= 0.01001);
     }
 }
+
+#[test]
+fn dense_nearly_collinear_polygon_offset_stays_one_outward_contour() {
+    // Synthetic analytic curve with tiny edges; no external CAD data is used.
+    let mut points = Vec::new();
+    for j in 0..257 {
+        let t = j as f64 * std::f64::consts::TAU / 257.;
+        let u = (j + 1) as f64 * std::f64::consts::TAU / 257.;
+        let radius = |a: f64| 13.7 + 0.003 * (17. * a).sin() + 0.0001 * (71. * a).cos();
+        let a = P::new(t.cos(), t.sin()) * radius(t);
+        let b = P::new(u.cos(), u.sin()) * radius(u);
+        points.push(a);
+        points.push(a + (b - a) * 1e-7);
+    }
+    let contour = Contour::polygon(points).reversed();
+    let paths = cam::offset(&contour, 0.43);
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].area().abs() > contour.area().abs());
+    let mut p = project();
+    p.material.kerf = 0.86;
+    add(&mut p, "synthetic contour", vec![contour], P::new(40., 40.));
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+}
+
+#[test]
+fn nesting_reports_a_complete_seed_before_refining_complex_shapes() {
+    use std::sync::mpsc;
+    let mut p = project();
+    p.width = 400.;
+    p.height = 300.;
+    for j in 0..5 {
+        let radius = 12. + j as f64 * 3.;
+        let points = (0..333).map(|k| {
+            let t = k as f64 * std::f64::consts::TAU / 333.;
+            P::new(t.cos(), t.sin()) * (radius + 0.01 * (t * 23.).sin())
+        });
+        add(
+            &mut p,
+            &format!("synthetic {}", j + 1),
+            vec![Contour::polygon(points)],
+            P::new(50., 50.),
+        );
+    }
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    let worker = std::thread::spawn(move || nesting::nest(&p, 5., c, Some(tx)));
+    let progress = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("No early nesting progress");
+    assert_eq!(progress.placed, 5);
+    assert!(progress.width > 0. && progress.height > 0.);
+    assert!(progress.utilization > 0. && progress.utilization <= 100.);
+    cancel.store(true, Ordering::Relaxed);
+    let result = worker.join().unwrap();
+    assert_eq!(result.placed, 5);
+}

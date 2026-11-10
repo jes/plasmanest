@@ -1,5 +1,6 @@
 mod app;
 mod desktop;
+mod file_picker;
 mod icons;
 use anyhow::{Context, Result, bail};
 use plasmanest::{cam, import, model::Project, nesting};

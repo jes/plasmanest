@@ -57,6 +57,29 @@ pub fn offset(c: &Contour, distance: f64) -> Vec<Contour> {
     if distance.abs() < EPS {
         return vec![c.clone()];
     }
+    if c.vertices.iter().all(|v| v.bulge.abs() < EPS) {
+        // Mesh projections contain almost-collinear edges at very different
+        // scales. Polygon offsetting handles these without the arc offsetter's
+        // unstable self-intersection stitching. Keep analytic arcs on the
+        // original arc-preserving path below.
+        use geo::algorithm::buffer::{BufferStyle, LineJoin};
+        let clockwise = c.area() < 0.;
+        let polygon = c.polygon_geo();
+        let buffered = polygon.buffer_with_style(
+            BufferStyle::new(if clockwise { distance } else { -distance })
+                .line_join(LineJoin::Round(0.05)),
+        );
+        return geometry::from_material(&buffered)
+            .into_iter()
+            .map(|p| {
+                if (p.area() < 0.) == clockwise {
+                    p
+                } else {
+                    p.reversed()
+                }
+            })
+            .collect();
+    }
     let mut pl = Polyline::<f64>::new_closed();
     for v in &c.vertices {
         pl.add(v.p.x, v.p.y, v.bulge);

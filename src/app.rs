@@ -38,12 +38,9 @@ enum DialogKind {
 }
 struct Browser {
     kind: DialogKind,
-    folder: PathBuf,
-    path: String,
-    overwrite: bool,
-    error: String,
-    focus_path: bool,
+    rx: Receiver<anyhow::Result<Option<Vec<PathBuf>>>>,
 }
+
 enum Loaded {
     Import(PathBuf, import::Imported),
     Project(PathBuf, Project),
@@ -58,6 +55,7 @@ struct NestWork {
     progress: Receiver<nesting::Progress>,
     cancel: Arc<AtomicBool>,
     last: Option<nesting::Progress>,
+    started: Instant,
 }
 struct Visual {
     id: u64,
@@ -118,6 +116,8 @@ pub struct App {
     pick_start: bool,
     ui_scale: f32,
     last_edit: Instant,
+    native_window: u32,
+    import_queue: std::collections::VecDeque<PathBuf>,
 }
 impl App {
     pub fn new() -> Self {
@@ -165,10 +165,12 @@ impl App {
             pick_start: false,
             ui_scale: 1.0,
             last_edit: Instant::now(),
+            native_window: 0,
+            import_queue: Default::default(),
         }
     }
     fn busy(&self) -> bool {
-        self.worker.is_some() || self.nest.is_some()
+        self.worker.is_some() || self.nest.is_some() || self.browser.is_some()
     }
     fn commit(&mut self, before: Project) {
         self.undo.push(before);
@@ -234,15 +236,15 @@ impl App {
                 .map(|s| format!("{}.nc", s.to_string_lossy()))
                 .unwrap_or("plasma.nc".into()),
         };
-        self.browser = Some(Browser {
-            kind,
-            folder: self.last_folder.clone(),
-            path: self.last_folder.join(name).to_string_lossy().into_owned(),
-            overwrite: false,
-            error: String::new(),
-            focus_path: true,
-        });
+        let purpose = match &kind {
+            DialogKind::Open => crate::file_picker::Purpose::Open,
+            DialogKind::SaveProject(_) => crate::file_picker::Purpose::Project(name),
+            DialogKind::Export(_) => crate::file_picker::Purpose::Gcode(name),
+        };
+        let rx = crate::file_picker::choose(purpose, self.last_folder.clone(), self.native_window);
+        self.browser = Some(Browser { kind, rx });
     }
+
     pub fn open_path(&mut self, path: PathBuf) {
         let ext = path
             .extension()
@@ -368,6 +370,9 @@ impl App {
                     placed: 0,
                     total: 0,
                     area: 0.,
+                    width: 0.,
+                    height: 0.,
+                    material_area: 0.,
                     cancelled: true,
                 });
             let _ = tx.send(result);
@@ -377,6 +382,7 @@ impl App {
             progress: prx,
             cancel,
             last: None,
+            started: Instant::now(),
         });
         self.message = "Searching for a compact arrangement…".into();
     }
@@ -405,6 +411,11 @@ impl App {
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
             }
+        }
+        if !self.busy()
+            && let Some(path) = self.import_queue.pop_front()
+        {
+            self.import_background(path);
         }
         if let Some(w) = &mut self.nest {
             while let Ok(p) = w.progress.try_recv() {
@@ -462,6 +473,10 @@ impl App {
         }
     }
     pub fn ui(&mut self, root: &mut egui::Ui, close_requested: bool) -> bool {
+        self.native_window = root
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("native_window")))
+            .unwrap_or(0);
         if close_requested {
             self.request(Pending::Quit);
         }
@@ -479,6 +494,9 @@ impl App {
         self.shortcuts(&ctx);
         egui::Panel::top("toolbar").show_inside(root, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show_inside(root, |ui| self.status(ui));
+        if self.nest.is_some() {
+            egui::Panel::bottom("nest_progress").show_inside(root, |ui| self.nest_progress(ui));
+        }
         if self.show_issues {
             egui::Panel::bottom("issues")
                 .resizable(true)
@@ -850,6 +868,35 @@ impl App {
                 ui.label(&self.message);
             }
         });
+    }
+    fn nest_progress(&mut self, ui: &mut egui::Ui) {
+        let Some(work) = &self.nest else {
+            return;
+        };
+        let elapsed = work.started.elapsed().as_secs_f64();
+        ui.horizontal(|ui| {
+            ui.strong("Auto-nesting");
+            ui.label(format!("{elapsed:.1} / 10 seconds"));
+            if ui.button("Stop / keep best").clicked() {
+                work.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        ui.add(egui::ProgressBar::new((elapsed / 10.).clamp(0., 1.) as f32).desired_height(6.));
+        if let Some(p) = &work.last {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    TEAL,
+                    format!("Best layout: {} / {} parts", p.placed, p.total),
+                );
+                ui.separator();
+                ui.label(format!("Occupied: {:.1} × {:.1} mm", p.width, p.height));
+                ui.separator();
+                ui.label(format!("Material density: {:.1}%", p.utilization));
+            });
+            ui.label(format!("{} · {} search attempts", p.phase, p.attempt));
+        } else {
+            ui.label("Preparing geometry and finding an initial layout…");
+        }
     }
     fn issues(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -1477,9 +1524,9 @@ impl App {
                     i.position = d.start + (p - d.pointer);
                     self.visuals_dirty = true;
                 }
-            } else if let Some(start) = self.pan_start {
+            } else if self.pan_start.is_some() {
                 let delta = response.drag_delta();
-                self.camera = start
+                self.camera = self.camera
                     + P::new(
                         -delta.x as f64 / self.zoom as f64,
                         delta.y as f64 / self.zoom as f64,
@@ -1493,10 +1540,10 @@ impl App {
         }
         if (response.dragged_by(egui::PointerButton::Middle)
             || response.dragged_by(egui::PointerButton::Secondary))
-            && let Some(start) = self.pan_start
+            && self.pan_start.is_some()
         {
             let delta = response.drag_delta();
-            self.camera = start
+            self.camera = self.camera
                 + P::new(
                     -delta.x as f64 / self.zoom as f64,
                     delta.y as f64 / self.zoom as f64,
@@ -1641,7 +1688,7 @@ impl App {
             sheet_rect.left_bottom() + Vec2::new(0., 8.),
             Align2::LEFT_TOP,
             format!("{} × {} mm", self.project.width, self.project.height),
-            FontId::proportional(12.),
+            FontId::proportional(15.),
             MUTED,
         );
         let zero = screen(P::default());
@@ -1673,7 +1720,7 @@ impl App {
                 r.center(),
                 Align2::CENTER_CENTER,
                 &k.name,
-                FontId::proportional(11.),
+                FontId::proportional(15.),
                 RED,
             );
         }
@@ -1727,7 +1774,7 @@ impl App {
                     screen(P::new(v.min.x, v.max.y)) + Vec2::new(3., 3.),
                     Align2::LEFT_TOP,
                     format!("{}  #{}", name, instance.id),
-                    FontId::proportional(11.),
+                    FontId::proportional(15.),
                     color,
                 );
             }
@@ -1765,7 +1812,7 @@ impl App {
                     screen(c.pierce) + Vec2::new(4., -4.),
                     Align2::LEFT_BOTTOM,
                     (index + 1).to_string(),
-                    FontId::proportional(10.),
+                    FontId::proportional(14.),
                     GOLD,
                 );
                 if self.show_travel
@@ -1817,7 +1864,7 @@ impl App {
             rect.left_bottom() + Vec2::new(12., -12.),
             Align2::LEFT_BOTTOM,
             help,
-            FontId::proportional(12.),
+            FontId::proportional(15.),
             MUTED,
         );
         if self.mark_keepout || self.pick_start {
@@ -2000,197 +2047,65 @@ impl App {
             }
         }
     }
-    fn file_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut b) = self.browser.take() else {
+    fn file_dialog(&mut self, _ctx: &egui::Context) {
+        let Some(browser) = &self.browser else {
             return;
         };
-        let open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut submit = false;
-        let mut cancel = false;
-        let save = !matches!(b.kind, DialogKind::Open);
-        let title = match &b.kind {
-            DialogKind::Open => "Open project or import geometry",
-            DialogKind::SaveProject(_) => "Save project",
-            DialogKind::Export(_) => "Save GRBL G-code",
+        let result = match browser.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("The file picker closed unexpectedly"))
+            }
         };
-        egui::Modal::new(egui::Id::new("file_browser")).show(ctx, |ui| {
-            ui.set_width(620.);
-            ui.heading(title);
-            ui.add_space(8.);
-            ui.horizontal(|ui| {
-                if ui.button("Up").clicked()
-                    && let Some(p) = b.folder.parent()
-                {
-                    b.folder = p.to_path_buf();
-                }
-                if ui.button("Home").clicked()
-                    && let Some(p) = std::env::var_os("HOME")
-                {
-                    b.folder = PathBuf::from(p);
-                }
-                ui.label(b.folder.to_string_lossy());
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(280.)
-                .min_scrolled_height(180.)
-                .show(ui, |ui| match std::fs::read_dir(&b.folder) {
-                    Ok(entries) => {
-                        let mut entries: Vec<_> = entries
-                            .filter_map(Result::ok)
-                            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                            .collect();
-                        entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
-                        for e in entries {
-                            let path = e.path();
-                            let dir = path.is_dir();
-                            let ext = path
-                                .extension()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_ascii_lowercase();
-                            if !dir
-                                && !save
-                                && !matches!(
-                                    ext.as_str(),
-                                    "stl" | "3mf" | "dxf" | "svg" | "plasmanest" | "pnest" | "json"
-                                )
-                            {
-                                continue;
-                            }
-                            let name = format!(
-                                "{}{}",
-                                if dir { "[+] " } else { "     " },
-                                e.file_name().to_string_lossy()
-                            );
-                            let response =
-                                ui.selectable_label(b.path == path.to_string_lossy(), name);
-                            if response.clicked() {
-                                b.path = path.to_string_lossy().into_owned();
-                                b.overwrite = false;
-                            }
-                            if response.double_clicked() {
-                                if dir {
-                                    b.folder = path;
-                                } else {
-                                    b.path = path.to_string_lossy().into_owned();
-                                    submit = true;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        ui.colored_label(RED, e.to_string());
-                    }
-                });
-            ui.separator();
-            ui.label(if save { "Save as" } else { "File or folder" });
-            let text = ui.add(egui::TextEdit::singleline(&mut b.path).desired_width(f32::INFINITY));
-            if b.focus_path {
-                text.request_focus();
-                b.focus_path = false;
+        let browser = self.browser.take().unwrap();
+        let paths = match result {
+            Ok(Some(paths)) if !paths.is_empty() => paths,
+            Ok(_) => return,
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                return;
             }
-            if text.changed() {
-                b.overwrite = false;
-            }
-            if text.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                submit = true;
-            }
-            if !b.error.is_empty() {
-                ui.colored_label(RED, &b.error);
-            }
-            if b.overwrite {
-                ui.colored_label(GOLD, "This file exists. Click Replace to overwrite it.");
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if b.overwrite {
-                        "Replace"
-                    } else if save {
-                        "Save"
-                    } else {
-                        "Open"
+        };
+        let path = paths[0].clone();
+        self.last_folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        match browser.kind {
+            DialogKind::Open => {
+                let is_project = |p: &Path| {
+                    p.extension().is_some_and(|s| {
+                        matches!(
+                            s.to_string_lossy().to_ascii_lowercase().as_str(),
+                            "plasmanest" | "pnest" | "json"
+                        )
                     })
-                    .clicked()
-                {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if !open || cancel {
-            return;
-        }
-        if submit {
-            let raw = PathBuf::from(&b.path);
-            let mut path = if raw.is_absolute() {
-                raw
-            } else {
-                b.folder.join(raw)
-            };
-            if path.is_dir() {
-                b.folder = path.clone();
-                b.path = path.to_string_lossy().into_owned();
-                b.error.clear();
-                self.browser = Some(b);
-                return;
-            }
-            if save && path.extension().is_none() {
-                path.set_extension(if matches!(b.kind, DialogKind::Export(_)) {
-                    "nc"
-                } else {
-                    "plasmanest"
-                });
-            }
-            if save && path.exists() && !b.overwrite {
-                b.path = path.to_string_lossy().into_owned();
-                b.overwrite = true;
-                self.browser = Some(b);
-                return;
-            }
-            self.last_folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            match b.kind {
-                DialogKind::Open => {
-                    let ext = path
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase();
-                    if matches!(ext.as_str(), "plasmanest" | "pnest" | "json") {
-                        self.request(Pending::Open(path));
+                };
+                if paths.iter().any(|p| is_project(p)) {
+                    if paths.len() != 1 {
+                        self.error=Some("Open a project on its own, or select multiple geometry files to import.".into());
                     } else {
-                        self.import_background(path);
+                        self.request(Pending::Open(path));
                     }
-                }
-                DialogKind::SaveProject(after) => match self.project.save(&path) {
-                    Ok(()) => {
-                        self.dirty = false;
-                        self.path = Some(path.clone());
-                        self.message = format!("Saved {}", path.display());
-                        if let Some(a) = after {
-                            self.perform(a);
-                        }
-                    }
-                    Err(e) => {
-                        b.kind = DialogKind::SaveProject(after);
-                        b.error = format!("{e:#}");
-                        self.browser = Some(b);
-                    }
-                },
-                DialogKind::Export(ref data) => {
-                    match plasmanest::model::atomic_write(&path, data.as_bytes()) {
-                        Ok(()) => self.message = format!("G-code written to {}", path.display()),
-                        Err(e) => {
-                            b.error = format!("{e:#}");
-                            self.browser = Some(b);
-                        }
-                    }
+                } else {
+                    self.import_queue.extend(paths);
                 }
             }
-        } else {
-            self.browser = Some(b);
+            DialogKind::SaveProject(after) => match self.project.save(&path) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.path = Some(path.clone());
+                    self.message = format!("Saved {}", path.display());
+                    if let Some(a) = after {
+                        self.perform(a);
+                    }
+                }
+                Err(e) => self.error = Some(format!("{e:#}")),
+            },
+            DialogKind::Export(data) => {
+                match plasmanest::model::atomic_write(&path, data.as_bytes()) {
+                    Ok(()) => self.message = format!("G-code written to {}", path.display()),
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
         }
     }
 }
@@ -2232,7 +2147,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new();
         frame(&ctx, &mut app, vec![]);
-        frame(&ctx, &mut app, quick_key(egui::Key::O));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: quick_key(egui::Key::O),
+                ..Default::default()
+            },
+            |ui| app.shortcuts(ui.ctx()),
+        );
         assert!(app.browser.is_some());
         app.browser = None;
         app.project.width = 123.;
@@ -2274,5 +2195,41 @@ mod tests {
         app.poll(false);
         assert!(app.plan.is_none());
         assert_eq!(app.plan_revision, 5);
+    }
+
+    #[test]
+    fn secondary_button_pan_accumulates_and_does_not_snap_back_when_still() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        frame(&ctx, &mut app, vec![]);
+        let origin = app.camera;
+        let zoom = app.zoom as f64;
+        let pointer = |pressed, pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let start = Pos2::new(500., 300.);
+        let finish = Pos2::new(550., 320.);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start), pointer(true, start)],
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(530., 310.))],
+        );
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(finish)]);
+        let moved = app.camera;
+        assert!((moved.x - origin.x + 50. / zoom).abs() < 1e-5);
+        assert!((moved.y - origin.y - 20. / zoom).abs() < 1e-5);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.camera, moved);
+        frame(&ctx, &mut app, vec![pointer(false, finish)]);
+        assert_eq!(app.camera, moved);
+        assert!(!app.dirty);
     }
 }
