@@ -33,11 +33,17 @@ Clicking a part's filled "keep" area selects the whole imported part, highlights
 
 Dragging a part translates it as a whole. Selecting it enables toolbar actions for scale, rotation and mirroring, with numeric controls where appropriate. Selection-specific actions are disabled when there is no selection. Manual contour start-point and lead editing remain attached to the selected part's geometry.
 
+Show a draggable rotation handle on the selected part, rotating around its transform pivot and applying the shared manual rotation to linked copies. Shift-drag snaps to 15-degree increments; Escape cancels; releasing the drag creates one undo step and triggers DRC. Right-clicking a part or file-list entry offers scale, rotate, mirror, linked/independent copies, add copies, unlink, fit, enable/disable, reload and delete. Right-button dragging still pans.
+
+Use one job-wide contour numbering scheme on the canvas, in the contour dropdown, in DRC messages and in output comments. Numbers follow instance/contour order independently of cutting order and include invalid and disabled contours. Highlight the selected contour distinctly over the toolpath preview and label it “Contour N”. Clicking a DRC issue selects its part and contour and fits the affected part, including generated leads, into the available canvas. Global issues fit the overall job.
+
 The left sidebar lists imported files and their instances, with enabled-for-cutting eye icons, selection and DRC status. Disabled entries use a crossed-out eye and subdued styling, while their parts remain visible and selectable on the canvas. Provide Reload from disk for each import in its properties or context menu.
 
 Provide an Add copies action beside the selected file, with a count and a Linked / Independent choice. Show linked instances together with a link indicator, and provide Unlink / Make independent on any instance. Independent copies appear as separate entries with distinguishable names. Selection properties must make it clear when an edit applies to a linked group.
 
 With no part selected, show project properties in the right sidebar: sheet dimensions, material preset and cutting settings, including default lead-in/out lengths. Provide a way to return to project properties while a part is selected. Include canvas tools for marking keep-out regions and controls for showing cutting paths, leads and travel moves.
+
+New projects have no material selected and empty kerf, feed, pierce delay and lead-in/out fields. Explicit zero values are distinct from unset fields. Projects with incomplete settings can be saved, imported and arranged, but G-code requires all cutting parameters. Let users save named cutting presets in their user configuration, including leads, and explicitly load them in future projects. Do not automatically select a preset. Existing projects retain their saved parameters.
 
 ### Nesting, checking and export
 
@@ -47,7 +53,7 @@ During nesting, show elapsed/search-budget time, the current stage, the best num
 
 Provide a DRC toolbar button to explicitly run the full checks. Show the latest check status and issues without replacing the canvas; selecting an issue highlights the affected geometry and part. Cheap checks also run automatically after completed operations, as described in the DRC section.
 
-Clicking Post-process on the toolbar generates the cutting plan and runs full DRC for the current project state. If blocking issues exist, show them for correction. Otherwise open a save dialog for the GRBL-compatible G-code output. Report successful export or a write error. Exporting G-code does not replace saving the project.
+Clicking Post-process on the toolbar generates the cutting plan and runs full DRC for the current project state. If issues exist, show them for review and offer explicit export override. After a successful check or accepted override, open a save dialog for the GRBL-compatible G-code output. Report successful export or a write error. Exporting G-code does not replace saving the project.
 
 Use suitable, consistent toolbar icons for opening/saving, transforms, nesting, DRC and post-processing. Give every icon a descriptive tooltip and use text alongside the main Nest and Post-process actions where space permits. Bundle icon assets so their appearance does not depend on the laptop's installed fonts or desktop icon theme.
 
@@ -77,7 +83,7 @@ Use double-precision millimetre coordinates for the geometric model. Preserve an
 
 Provide a DRC stage over imported geometry, placements and generated cutting paths. Check for invalid or open contours, self-intersections, material overlaps, insufficient cutting clearance, placement outside the sheet or in keep-out regions, and kerf offsets that erase, split or otherwise invalidate intended features. Keep-out regions constrain placement, not machine travel.
 
-Check actual lead-in/out geometry and the kerf swept by the torch against retained material, including neighbouring parts. Check cutting paths against sheet edges and neighbouring cuts. Numerical tolerances must not allow a known clearance violation to pass. Highlight issues on the shared part/toolpath canvas and identify the affected part or contour in a list. Blocking errors must be resolved or the affected part disabled before G-code export.
+Check actual lead-in/out geometry and the kerf swept by the torch against retained material, including neighbouring parts. Check cutting paths against sheet edges and neighbouring cuts. Numerical tolerances must not allow a known clearance violation to pass. Highlight issues on the shared part/toolpath canvas and identify the affected part or contour in a list. Failed DRC opens an issue review with an explicit “Export anyway” action; no override is remembered for later exports. Only generated paths from the preview can be exported; identify omitted/unbuildable contours. Missing cutting values still require user input. Annotate overridden G-code with its DRC issues.
 
 Run inexpensive affected checks after every completed operation that changes geometry, placement or cutting settings, including imports, reloads, drags, transforms, nesting and kerf/lead/margin edits. A completed drag means mouse release, rather than running full checks on every pointer movement. If full checking is too costly for automatic execution, defer the expensive checks to the DRC toolbar button and post-processing. Run expensive checks in the background and identify results with the project state they checked; do not present old results as current after another edit. Show pending or stale status whenever required checks have not been completed for the current state.
 
@@ -88,6 +94,8 @@ Always run full DRC on the current cutting plan before G-code export. Disabled p
 Initially provide one built-in GRBL-compatible post-processor, targeting the existing machine and ../plasma-wifi sender. A general post-processor plugin system and support for other controller dialects are outside the initial scope.
 
 Export the same validated cutting plan shown in the preview, including kerf compensation, leads, feed rates, torch control, pierce delays and containment-based cut order. Exclude disabled parts. Use millimetres and explicit positioning modes, and preserve supported circular arc moves rather than unnecessarily flattening them.
+
+Emit ordinary G2/G3 arcs with absolute X/Y endpoints and start-relative I/J centre offsets, as GRBL expects by default. Do not emit G91.1 or G90.1.
 
 Include readable comments identifying parts, contours and the purpose of each cutting section, so the output can be inspected and individual sections understood when cutting manually. Keep the machine-specific output settings in the small machine configuration section.
 

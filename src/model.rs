@@ -6,22 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Material {
     pub name: String,
-    pub kerf: f64,
-    pub feed: f64,
-    pub pierce_delay: f64,
-}
-impl Default for Material {
-    fn default() -> Self {
-        Self {
-            name: "3 mm steel".into(),
-            kerf: 1.2,
-            feed: 1500.0,
-            pierce_delay: 0.5,
-        }
-    }
+    pub kerf: Option<f64>,
+    pub feed: Option<f64>,
+    pub pierce_delay: Option<f64>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Override {
@@ -79,9 +70,12 @@ pub struct Project {
     pub width: f64,
     pub height: f64,
     pub margin: f64,
-    pub lead_in: f64,
-    pub lead_out: f64,
+    #[serde(default)]
+    pub lead_in: Option<f64>,
+    #[serde(default)]
+    pub lead_out: Option<f64>,
     pub material: Material,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library: Vec<Material>,
     pub machine: Machine,
     pub definitions: Vec<Definition>,
@@ -96,10 +90,10 @@ impl Default for Project {
             width: 400.0,
             height: 300.0,
             margin: 5.0,
-            lead_in: 3.0,
-            lead_out: 0.0,
+            lead_in: None,
+            lead_out: None,
             material: Material::default(),
-            library: vec![Material::default()],
+            library: vec![],
             machine: Machine::default(),
             definitions: vec![],
             instances: vec![],
@@ -109,6 +103,17 @@ impl Default for Project {
     }
 }
 impl Project {
+    /// One job-wide number per contour, including invalid/disabled outlines.
+    /// Moving a part or changing the cutting order does not renumber it.
+    pub fn contour_number(&self, instance: u64, contour: usize) -> usize {
+        1 + contour
+            + self
+                .instances
+                .iter()
+                .take_while(|i| i.id != instance)
+                .map(|i| self.definition(i.definition).contours.len())
+                .sum::<usize>()
+    }
     pub fn id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -245,19 +250,24 @@ impl Project {
             "Sheet dimensions must be positive and finite"
         );
         for v in [
-            self.margin,
+            Some(self.margin),
             self.lead_in,
             self.lead_out,
             self.material.kerf,
             self.material.pierce_delay,
-        ] {
+        ]
+        .into_iter()
+        .flatten()
+        {
             ensure!(
                 v.is_finite() && v >= 0.0,
                 "Lengths and pierce delay must be finite and nonnegative"
             );
         }
         ensure!(
-            self.material.feed.is_finite() && self.material.feed > 0.0,
+            self.material
+                .feed
+                .is_none_or(|feed| feed.is_finite() && feed > 0.0),
             "Feed rate must be positive"
         );
         ensure!(
@@ -319,6 +329,28 @@ impl Project {
                 "Invalid keep-out rectangle"
             );
         }
+        Ok(())
+    }
+    pub fn missing_cutting_parameters(&self) -> Vec<&'static str> {
+        [
+            ("kerf", self.material.kerf),
+            ("feed rate", self.material.feed),
+            ("pierce delay", self.material.pierce_delay),
+            ("lead-in length", self.lead_in),
+            ("lead-out length", self.lead_out),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect()
+    }
+    pub fn require_cutting_parameters(&self) -> Result<()> {
+        self.validate()?;
+        let missing = self.missing_cutting_parameters();
+        ensure!(
+            missing.is_empty(),
+            "Enter cutting parameters: {}",
+            missing.join(", ")
+        );
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {

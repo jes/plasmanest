@@ -66,10 +66,125 @@ fn project() -> Project {
         width: 300.,
         height: 200.,
         margin: 3.,
-        lead_in: 2.,
-        lead_out: 0.,
+        material: plasmanest::model::Material {
+            name: "Synthetic cutting test".into(),
+            kerf: Some(1.2),
+            feed: Some(1500.),
+            pierce_delay: Some(0.5),
+        },
+        lead_in: Some(2.),
+        lead_out: Some(0.),
         ..Default::default()
     }
+}
+
+#[test]
+fn empty_cutting_parameters_are_saved_but_never_used_for_export() {
+    let mut p = Project::default();
+    assert!(p.material.name.is_empty());
+    assert!(p.library.is_empty());
+    assert_eq!(p.missing_cutting_parameters().len(), 5);
+    add(
+        &mut p,
+        "synthetic-blank.svg",
+        vec![rect(0., 0., 30., 20.)],
+        P::new(60., 60.),
+    );
+    let file = Temp::new("plasmanest");
+    p.save(&file.0).unwrap();
+    let loaded = Project::load(&file.0).unwrap();
+    assert_eq!(
+        loaded.missing_cutting_parameters(),
+        p.missing_cutting_parameters()
+    );
+    let plan = cam::build(&loaded);
+    assert!(!plan.valid());
+    assert!(plan.issues.iter().any(|i| i.message.contains("feed rate")));
+    assert!(cam::gcode_with_drc_override(&loaded, &plan, true).is_err());
+}
+
+#[test]
+fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
+    use plasmanest::presets::Store;
+    let file = Temp::new("presets.json");
+    let mut store = Store::load(file.0.clone()).unwrap();
+    let mut configured = project();
+    configured.lead_in = Some(0.);
+    configured.lead_out = Some(0.);
+    configured.material.pierce_delay = Some(0.);
+    store.save(&configured).unwrap();
+    configured.material.feed = Some(1700.);
+    store.save(&configured).unwrap();
+    let reloaded = Store::load(file.0.clone()).unwrap();
+    assert_eq!(reloaded.presets.len(), 1);
+    let mut fresh = Project::default();
+    assert_eq!(fresh.missing_cutting_parameters().len(), 5);
+    reloaded.presets[0].apply(&mut fresh);
+    fresh.require_cutting_parameters().unwrap();
+    assert_eq!(fresh.material.feed, Some(1700.));
+    assert_eq!(fresh.material.pierce_delay, Some(0.));
+    assert_eq!(fresh.lead_in, Some(0.));
+    assert_eq!(fresh.width, 400.);
+    assert!(fresh.instances.is_empty());
+    let old_project_numbers = serde_json::to_vec(&configured).unwrap();
+    let roundtrip: Project = serde_json::from_slice(&old_project_numbers).unwrap();
+    assert_eq!(roundtrip.material.feed, Some(1700.));
+    assert_eq!(roundtrip.lead_in, Some(0.));
+    assert!(store.save(&Project::default()).is_err());
+    assert_eq!(store.presets.len(), 1);
+}
+
+#[test]
+fn explicit_drc_override_exports_generated_paths_and_records_the_issues() {
+    let mut p = project();
+    p.lead_in = Some(0.);
+    add(
+        &mut p,
+        "synthetic-overlap-a.svg",
+        vec![rect(0., 0., 30., 20.)],
+        P::new(60., 60.),
+    );
+    add(
+        &mut p,
+        "synthetic-overlap-b.svg",
+        vec![rect(0., 0., 30., 20.)],
+        P::new(70., 60.),
+    );
+    let plan = cam::build(&p);
+    assert!(!plan.valid());
+    assert!(!plan.cuts.is_empty());
+    assert!(cam::gcode(&p, &plan).is_err());
+    let code = cam::gcode_with_drc_override(&p, &plan, true).unwrap();
+    assert!(code.contains("exported with DRC override"));
+    assert!(code.contains("(DRC:"));
+    assert_eq!(code.matches("(Cut ").count(), plan.cuts.len());
+    assert!(!code.contains("G91.1"));
+    assert!(cam::gcode_with_drc_override(&p, &cam::Plan::default(), true).is_err());
+}
+
+#[test]
+fn contour_numbers_are_unique_across_parts_copies_and_disabled_paths() {
+    let mut p = project();
+    let a = add(
+        &mut p,
+        "synthetic-two-contours.svg",
+        vec![rect(0., 0., 40., 30.), rect(10., 10., 10., 10.)],
+        P::new(60., 60.),
+    );
+    let b = add(
+        &mut p,
+        "synthetic-third-contour.svg",
+        vec![rect(0., 0., 20., 20.)],
+        P::new(140., 60.),
+    );
+    let c = p.copy(a, true);
+    p.instances[0].enabled = false;
+    p.instances[1].angle = 43.;
+    assert_eq!(p.contour_number(a, 0), 1);
+    assert_eq!(p.contour_number(a, 1), 2);
+    assert_eq!(p.contour_number(b, 0), 3);
+    assert_eq!(p.contour_number(c, 0), 4);
+    assert_eq!(p.contour_number(c, 1), 5);
 }
 
 #[test]
@@ -179,6 +294,14 @@ fn circular_arcs_survive_import_offset_mirror_and_export() {
     assert!(plan.valid(), "{:?}", plan.issues);
     let code = cam::gcode(&p, &plan).unwrap();
     assert!(code.contains("G2 X"));
+    assert!(code.contains("G90 (Absolute positions)"));
+    assert!(!code.contains("G91.1"));
+    assert!(!code.contains("G90.1"));
+    assert!(
+        code.lines()
+            .filter(|line| line.starts_with("G2 X"))
+            .all(|line| line.contains(" I") && line.contains(" J"))
+    );
     assert!(code.contains("G4 P0.5"));
     assert!(!code.contains(" Z"));
     assert!(plan.cuts.iter().all(|c| c.instance == id));
@@ -331,8 +454,8 @@ fn nesting_fits_child_inside_host_opening() {
     p.width = 125.;
     p.height = 125.;
     p.margin = 2.;
-    p.lead_in = 0.;
-    p.material.kerf = 0.5;
+    p.lead_in = Some(0.);
+    p.material.kerf = Some(0.5);
     let host = add(
         &mut p,
         "frame",
@@ -366,7 +489,7 @@ fn unplaced_parts_fully_outside_sheet_and_retryable() {
     let mut p = project();
     p.width = 50.;
     p.height = 50.;
-    p.lead_in = 0.;
+    p.lead_in = Some(0.);
     let a = add(
         &mut p,
         "oversize",
@@ -498,7 +621,7 @@ fn dense_nearly_collinear_polygon_offset_stays_one_outward_contour() {
     assert_eq!(paths.len(), 1);
     assert!(paths[0].area().abs() > contour.area().abs());
     let mut p = project();
-    p.material.kerf = 0.86;
+    p.material.kerf = Some(0.86);
     add(&mut p, "synthetic contour", vec![contour], P::new(40., 40.));
     let plan = cam::build(&p);
     assert!(plan.valid(), "{:?}", plan.issues);

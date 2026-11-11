@@ -404,12 +404,21 @@ pub fn nest(
         .flat_map(|d| d.overrides.values())
         .flat_map(|o| [o.lead_in, o.lead_out])
         .flatten()
-        .fold(project.lead_in.max(project.lead_out), f64::max);
+        .fold(
+            project
+                .lead_in
+                .unwrap_or(0.)
+                .max(project.lead_out.unwrap_or(0.)),
+            f64::max,
+        );
     let gap = project
         .margin
-        .max(project.material.kerf * 2. + largest_lead)
+        .max(project.material.kerf.unwrap_or(0.) * 2. + largest_lead)
         + CURVE_TOL * 4.;
-    let edge = project.margin.max(project.material.kerf + largest_lead) + CURVE_TOL * 2.;
+    let edge = project
+        .margin
+        .max(project.material.kerf.unwrap_or(0.) + largest_lead)
+        + CURVE_TOL * 2.;
     let mut shape_cache: HashMap<ShapeKey, Shape> = HashMap::new();
     let mut nfp_cache: HashMap<NfpKey, MultiPolygon> = HashMap::new();
     let mut base = HashMap::new();

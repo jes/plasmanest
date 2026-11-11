@@ -13,7 +13,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Plasmanest\nUsage: plasmanest [PROJECT.plasmanest | PART.stl/3mf/dxf/svg ...]\n       plasmanest --check PROJECT\n       plasmanest --export PROJECT OUTPUT.nc\n       plasmanest --nest PROJECT OUTPUT.plasmanest [SECONDS]\n       plasmanest --import INPUT OUTPUT.plasmanest\n\nPortable, software-rendered X11 plasma CAM. Projects embed imported geometry."
+            "Plasmanest\nUsage: plasmanest [PROJECT.plasmanest | PART.stl/3mf/dxf/svg ...]\n       plasmanest --check PROJECT\n       plasmanest --export PROJECT OUTPUT.nc [--ignore-drc]\n       plasmanest --nest PROJECT OUTPUT.plasmanest [SECONDS]\n       plasmanest --import INPUT OUTPUT.plasmanest\n\nPortable, software-rendered X11 plasma CAM. Projects embed imported geometry."
         );
         return Ok(());
     }
@@ -26,7 +26,10 @@ fn main() -> Result<()> {
             for i in &plan.issues {
                 println!(
                     "Part {:?}, contour {:?}: {}",
-                    i.instance, i.contour, i.message
+                    i.instance,
+                    i.contour
+                        .map(|c| i.instance.map_or(c + 1, |id| p.contour_number(id, c))),
+                    i.message
                 );
             }
             println!(
@@ -51,9 +54,14 @@ fn main() -> Result<()> {
                     eprintln!("{}", i.message);
                 }
             }
+            let override_drc = match args.get(3).map(String::as_str) {
+                None => false,
+                Some("--ignore-drc") => true,
+                Some(flag) => bail!("Unknown export option {flag}"),
+            };
             plasmanest::model::atomic_write(
                 &PathBuf::from(output),
-                cam::gcode(&p, &plan)?.as_bytes(),
+                cam::gcode_with_drc_override(&p, &plan, override_drc)?.as_bytes(),
             )?;
             println!("Wrote {output}");
             return Ok(());

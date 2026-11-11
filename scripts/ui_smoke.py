@@ -111,6 +111,15 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         assert any(v["bulge"] for c in p["definitions"][0]["contours"] for v in c["vertices"])
 
         assert p["width"] == 400 and p["height"] == 300
+        assert all(p["material"][key] is None for key in ("kerf", "feed", "pierce_delay"))
+        assert p["lead_in"] is None and p["lead_out"] is None
+        # Geometry-only imports remain incomplete until cutting values are supplied.
+        p["material"] = dict(name="Synthetic smoke settings", kerf=1.2, feed=1500, pierce_delay=0.5)
+        p["lead_in"], p["lead_out"] = 3, 0
+        project.write_text(json.dumps(p))
+        key("ctrl+o")
+        enter_path(project)
+        time.sleep(0.5)
         before_pan = screenshot("01-before-pan.png")
         command("mousemove", "--window", window, 750, 400, "mousedown", 3)
         time.sleep(0.1)
@@ -193,11 +202,30 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         code = output.read_text()
         assert "G2 X" in code and "G3 X" in code and "M3 S" in code and "G4 P" in code
         assert "(Cut 1:" in code and code.endswith("M2 (End of job)\n")
+        assert "G91.1" not in code
+
+        # Presets live outside projects and require explicit selection each time.
+        key("Escape")
+        click(1010, 400)  # Save / update preset in Project properties
+        preset_file = temporary / "config/plasmanest/presets.json"
+        wait(preset_file.exists, "Cutting preset was not saved")
+        assert json.loads(preset_file.read_text())[0]["material"]["feed"] == 1500
 
         # A clean New action returns to an empty project; it must not import a
         # project as geometry or confuse G-code export with project saving.
         key("ctrl+n")
         wait(lambda: command("getwindowname", window).startswith("Untitled"), "New project shortcut failed")
+        blank_project = temporary / "blank.plasmanest"
+        key("ctrl+s")
+        enter_path(blank_project)
+        blank = json.loads(blank_project.read_text())
+        assert all(blank["material"][k] is None for k in ("kerf", "feed", "pierce_delay"))
+        assert blank["lead_in"] is None and blank["lead_out"] is None
+        click(1010, 248)  # Load saved preset
+        click(1010, 281)  # explicitly choose the saved synthetic settings
+        key("ctrl+s")
+        wait(lambda: json.loads(blank_project.read_text())["material"]["feed"] == 1500,
+             "Explicit preset selection did not apply settings")
         key("ctrl+o")
         enter_path(project)
         wait(lambda: command("getwindowname", window).startswith("job.plasmanest"), "Saved project did not reopen")
@@ -213,6 +241,75 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         key("ctrl+s")
         wait(lambda: "*" not in command("getwindowname", window), "Project did not save after cancelling replacement")
 
+        # A deliberately used area gives one DRC error while leaving all paths
+        # buildable. Exercise the explicit override and part-focused navigation.
+        p = json.loads(project.read_text())
+        p["instances"] = p["instances"][:1]
+        did = p["instances"][0]["definition"]
+        p["definitions"] = [d for d in p["definitions"] if d["id"] == did]
+        p["definitions"][0].update(rotation=0, mirror=False, scale=1)
+        p["instances"][0].update(position=dict(x=200, y=150), angle=0)
+        p["width"], p["height"] = 400, 300
+        p["keepouts"] = [dict(name="Synthetic used sheet", min=dict(x=180, y=130), max=dict(x=220, y=170))]
+        override_project = temporary / "override.plasmanest"
+        override_project.write_text(json.dumps(p))
+        strict = subprocess.run([str(BINARY), "--export", str(override_project), str(temporary / "denied.nc")],
+                                capture_output=True, text=True)
+        assert strict.returncode != 0 and not (temporary / "denied.nc").exists()
+        forced = temporary / "cli-override.nc"
+        subprocess.run([str(BINARY), "--export", str(override_project), str(forced), "--ignore-drc"],
+                       capture_output=True, text=True, check=True)
+        assert "exported with DRC override" in forced.read_text()
+        key("ctrl+o")
+        enter_path(override_project)
+        click(950, 20)
+        time.sleep(0.6)
+        assert not native_dialogs(), "Failed DRC silently opened an export picker"
+        screenshot("07-drc-override.png")
+        click(410, 540)  # Export anyway
+        overridden = temporary / "override.nc"
+        enter_path(overridden)
+        wait(overridden.exists, "Override did not write G-code")
+        assert "exported with DRC override" in overridden.read_text()
+        assert overridden.read_text().count("(Cut ") == 3
+
+        before_focus = screenshot("08-before-drc-focus.png")
+        click(220, 881)  # affected part's DRC row
+        focused = screenshot("08-drc-focus.png")
+        assert ImageChops.difference(before_focus.crop((210, 100, 900, 830)),
+                                    focused.crop((210, 100, 900, 830))).getbbox(), "DRC issue did not focus the part"
+        click(980, 530)  # contour dropdown
+        click(970, 628)  # Contour 3, the synthetic bracket's outer outline
+        outer = screenshot("08-contour-selected.png")
+        canvas = outer.crop((210, 100, 905, 830))
+        cyan = Image.new("L", canvas.size)
+        pixels = getattr(canvas, "get_flattened_data", canvas.getdata)()
+        cyan.putdata([255 if rgb == (108, 223, 255) else 0 for rgb in pixels])
+        bounds = cyan.getbbox()
+        assert bounds and bounds[2] - bounds[0] > 500, "Selected outer contour was not highlighted"
+        cx, cy = (bounds[0] + bounds[2] - 1) / 2 + 210, (bounds[1] + bounds[3] - 1) / 2 + 100
+        knob_y = bounds[1] + 100 - 32
+        radius = cy - knob_y
+        command("mousemove", "--window", window, round(cx), round(knob_y), "mousedown", 1)
+        time.sleep(0.1)
+        command("mousemove", "--window", window, round(cx + radius * 0.7071), round(cy - radius * 0.7071))
+        time.sleep(0.1)
+        command("mousemove", "--window", window, round(cx + radius), round(cy))
+        time.sleep(0.2)
+        command("mouseup", 1)
+        key("ctrl+s")
+        rotated = json.loads(override_project.read_text())
+        assert abs(rotated["definitions"][0]["rotation"] + 90) < 1, "Rotation handle did not rotate the part"
+        key("ctrl+z")
+        key("ctrl+s")
+        assert json.loads(override_project.read_text())["definitions"][0]["rotation"] == 0, "Rotation was not one undo step"
+
+        click(round(cx), round(cy), button=3)
+        screenshot("09-part-context-menu.png")
+        click(round(cx + 80), round(cy + 78))  # Mirror horizontally
+        key("ctrl+s")
+        assert json.loads(override_project.read_text())["definitions"][0]["mirror"], "Part context action did not apply"
+
         # Normal window-manager close must terminate cleanly.
         d = display.Display()
         w = d.create_resource_object("window", int(window))
@@ -223,7 +320,7 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         process.wait(timeout=5)
         d.close()
         assert process.returncode == 0, (ARTIFACTS / "stderr.log").read_text()
-        print("GUI smoke passed: import, save/open, linked/independent copies, transforms, persistent panning, tooltips, nesting progress, DRC, native save/open, arc G-code export, unsaved confirmation and close")
+        print("GUI smoke passed: import, save/open, linked/independent copies, rotation handle/undo, part context menu, contour highlight, DRC focus/override, blank defaults, persistent opt-in presets, panning, tooltips, nesting progress, native pickers, arc export, unsaved confirmation and close")
     except Exception:
         if window and process.poll() is None:
             screenshot("failure.png")

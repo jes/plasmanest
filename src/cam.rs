@@ -217,6 +217,15 @@ pub fn build(project: &Project) -> Plan {
         issue(&mut plan, None, None, e.to_string());
         return plan;
     }
+    for name in project.missing_cutting_parameters() {
+        issue(
+            &mut plan,
+            None,
+            None,
+            format!("Enter cutting parameter: {name}"),
+        );
+    }
+    let kerf = project.material.kerf.unwrap_or(0.);
     let enabled: Vec<_> = project.instances.iter().filter(|i| i.enabled).collect();
     if enabled.is_empty() {
         issue(&mut plan, None, None, "No enabled parts to cut");
@@ -364,7 +373,7 @@ pub fn build(project: &Project) -> Plan {
             } else {
                 c.reversed()
             };
-            let paths = offset(&oriented, project.material.kerf / 2.);
+            let paths = offset(&oriented, kerf / 2.);
             if paths.len() != 1 {
                 issue(
                     &mut plan,
@@ -388,10 +397,12 @@ pub fn build(project: &Project) -> Plan {
                 continue;
             }
             let override_ = d.overrides.get(&ci);
-            let input = override_.and_then(|o| o.lead_in).unwrap_or(project.lead_in);
+            let input = override_
+                .and_then(|o| o.lead_in)
+                .unwrap_or(project.lead_in.unwrap_or(0.));
             let output = override_
                 .and_then(|o| o.lead_out)
-                .unwrap_or(project.lead_out);
+                .unwrap_or(project.lead_out.unwrap_or(0.));
             let manual = override_.and_then(|o| o.start).map(|p| {
                 Contour::polygon([p])
                     .transformed(d.pivot, i.position, d.scale, d.mirror, d.rotation + i.angle)
@@ -426,21 +437,9 @@ pub fn build(project: &Project) -> Plan {
                 let rotated = start_at(path, edge, t);
                 let (pierce, exit) = lead_points(&rotated, input, output);
                 let start = rotated.vertices[0].p;
-                if lead_valid(
-                    pierce,
-                    start,
-                    &good,
-                    &nominal_contours,
-                    project.material.kerf,
-                    &sheet,
-                ) && lead_valid(
-                    start,
-                    exit,
-                    &good,
-                    &nominal_contours,
-                    project.material.kerf,
-                    &sheet,
-                ) {
+                if lead_valid(pierce, start, &good, &nominal_contours, kerf, &sheet)
+                    && lead_valid(start, exit, &good, &nominal_contours, kerf, &sheet)
+                {
                     chosen = Some((rotated, pierce, exit));
                     break;
                 }
@@ -465,7 +464,7 @@ pub fn build(project: &Project) -> Plan {
                     .map(Into::into)
                     .collect(),
             )
-            .buffer(project.material.kerf / 2.);
+            .buffer(kerf / 2.);
             if swept
                 .difference(&MultiPolygon::new(vec![sheet.clone()]))
                 .unsigned_area()
@@ -535,7 +534,7 @@ pub fn build(project: &Project) -> Plan {
             let cb = &plan.cuts[b];
             let la = closed_line(&ca.path);
             let lb = closed_line(&cb.path);
-            if Euclidean.distance(&la, &lb) + EPS < project.material.kerf {
+            if Euclidean.distance(&la, &lb) + EPS < kerf {
                 let id = ca.instance;
                 let ci = ca.contour;
                 issue(
@@ -587,19 +586,44 @@ fn comment(s: &str) -> String {
         .collect()
 }
 pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
-    if !plan.valid() {
+    gcode_with_drc_override(project, plan, false)
+}
+
+/// Explicit export override; missing parameters and unbuildable paths cannot be invented.
+pub fn gcode_with_drc_override(
+    project: &Project,
+    plan: &Plan,
+    allow_drc_errors: bool,
+) -> Result<String> {
+    project.require_cutting_parameters()?;
+    if !allow_drc_errors && !plan.valid() {
         bail!("DRC must pass before exporting G-code");
     }
+    anyhow::ensure!(!plan.cuts.is_empty(), "No cutting paths could be generated");
+    let kerf = project.material.kerf.unwrap();
+    let feed = project.material.feed.unwrap();
+    let pierce_delay = project.material.pierce_delay.unwrap();
     let mut out = String::new();
+    if allow_drc_errors && !plan.issues.is_empty() {
+        writeln!(
+            out,
+            "(WARNING: exported with DRC override; {} issues)",
+            plan.issues.len()
+        )?;
+        for issue in &plan.issues {
+            writeln!(out, "(DRC: {})", comment(&issue.message))?;
+        }
+    }
     writeln!(
         out,
         "(Plasmanest - GRBL plasma toolpath)\n(Material: {})\n(Kerf {} mm; feed {} mm/min; pierce delay {} s)",
         comment(&project.material.name),
-        number(project.material.kerf),
-        number(project.material.feed),
-        number(project.material.pierce_delay)
+        number(kerf),
+        number(feed),
+        number(pierce_delay)
     )?;
-    out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG91.1 (Incremental arc centres)\nG94 (Feed per minute)\nG54 (Work coordinates)\nM5 (Torch off)\n");
+    // GRBL always interprets I/J relative to the arc start; no arc mode command is needed.
+    out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG94 (Feed per minute)\nG54 (Work coordinates)\nM5 (Torch off)\n");
     let origin = project.machine.origin;
     for (order, c) in plan.cuts.iter().enumerate() {
         writeln!(
@@ -608,7 +632,7 @@ pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
             order + 1,
             comment(&c.name),
             c.instance,
-            c.contour + 1,
+            project.contour_number(c.instance, c.contour),
             c.depth
         )?;
         let p = c.pierce + origin;
@@ -623,12 +647,8 @@ pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
             "M3 S{} (Torch on)",
             number(project.machine.torch_power)
         )?;
-        if project.material.pierce_delay > 0. {
-            writeln!(
-                out,
-                "G4 P{} (Pierce dwell, seconds)",
-                number(project.material.pierce_delay)
-            )?;
+        if pierce_delay > 0. {
+            writeln!(out, "G4 P{} (Pierce dwell, seconds)", number(pierce_delay))?;
         }
         let vs = &c.path.vertices;
         let start = vs[0].p + origin;
@@ -638,10 +658,10 @@ pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
                 "G1 X{} Y{} F{} (Lead in)",
                 number(start.x),
                 number(start.y),
-                number(project.material.feed)
+                number(feed)
             )?;
         } else {
-            writeln!(out, "F{}", number(project.material.feed))?;
+            writeln!(out, "F{}", number(feed))?;
         }
         for j in 0..vs.len() {
             let a = vs[j];

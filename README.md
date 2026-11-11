@@ -16,13 +16,13 @@ The release executable is statically linked with musl. Software rendering, large
 ## Use
 
 - **File → Open** loads a `.plasmanest` project or imports STL, 3MF, DXF or SVG into the current project. Projects embed geometry; source files are only needed for **Reload from disk**.
-- New projects start with a **400 × 300 mm** sheet. Set dimensions, material/kerf/feed/pierce delay and default lead lengths in **Project properties**. Save named material presets with the project.
-- Select retained material on the canvas or an entry in the files list. Drag to move, use toolbar or sidebar transforms, and **Add copies** to create linked or independent instances. Linked copies share geometry, scale, mirror, manual rotation and contour settings; placement remains independent. **Unlink** preserves the current appearance.
+- New projects start with a **400 × 300 mm** sheet and **empty cutting parameters**. Enter kerf, feed, pierce delay and lead lengths in **Project properties**, or explicitly load a saved preset. **Save / update preset** stores named settings for future projects in `$XDG_CONFIG_HOME/plasmanest/presets.json` (normally `~/.config/plasmanest/presets.json`); presets are never selected automatically. Existing projects retain their saved settings.
+- Select retained material on the canvas or an entry in the files list. Drag to move; drag the rotation handle to rotate (**Shift** snaps to 15°, **Escape** cancels). Right-click a part for transforms, linked/independent copies, reload, enable/disable, fit or delete. Linked copies share geometry, scale, mirror, manual rotation and contour settings; placement remains independent. **Unlink** preserves the current appearance. Contour numbers match between canvas, dropdown and DRC; the selected contour is highlighted in cyan. Contour numbers identify geometry independently of cutting order.
 - **Reload from disk** replaces a definition's geometry for all linked copies without changing the import frame, pivot or transforms. Independent copies reload separately. Changed contour overrides are flagged for review.
 - **Draw keep-out** marks a rectangular used/unavailable sheet region. Keep-outs constrain placement, not rapid travel.
 - **Nest** opens the saved margin setting; **Nest** inside that window starts a cancellable ten-second search. A quick initial layout gives every part a placement attempt before refinement. Progress shows the best part count, occupied rectangle, material density, elapsed time and current search stage. Arbitrary angles are supported. Parts which cannot be placed are moved outside the sheet and disabled; another run retries automatic exclusions. Auto-nesting never mirrors parts.
-- **DRC** checks contours, margins, overlap, keep-outs, kerf failures and leads. Checks run after completed edits when cheap. Stale results are marked; full checks always run before export. Click issues to select affected parts.
-- **Post-process** opens the G-code save dialog after DRC passes. Output uses XY motion, millimetres, absolute positions, incremental arc centres, M3/M5 torch control and explicit pierce dwells. Containment determines cut order across the entire sheet, including nested parts.
+- **DRC** checks contours, margins, overlap, keep-outs, kerf failures and leads. Checks run after completed edits when cheap. Stale results are marked; full checks always run before export. Clicking an issue selects its contour and fits the affected part in view.
+- **Post-process** opens the G-code save dialog after DRC passes. Failed DRC offers **Export anyway** after showing the issues and generated-path count. It exports those generated paths, with DRC comments; missing cutting values and unbuildable paths cannot be substituted. Output uses millimetres, absolute XY endpoints, normal G2/G3 arcs with start-relative I/J offsets, M3/M5 torch control and explicit pierce dwells. Containment determines cut order across the entire sheet, including nested parts.
 - **File → Save / Save as** saves the editable project. Saving G-code is separate. Unsaved projects prompt before replacement or closing.
 
 Drag empty canvas or use the middle/right mouse button to pan; wheel zooms around the pointer; **F** fits sheet and parts. **Ctrl+wheel** scales the interface. **Ctrl+O/S/N**, **Ctrl+Z/Y**, **Delete**, and **Escape** provide the usual open/save/new, undo/redo, remove and cancel actions. Toolbar icons have tooltips.
@@ -53,8 +53,10 @@ Headless commands use the same geometry and CAM engine as the GUI:
 
 ```sh
 ./dist/plasmanest --import examples/bracket.svg /tmp/bracket.plasmanest
+./dist/plasmanest /tmp/bracket.plasmanest # enter cutting parameters and save
 ./dist/plasmanest --check /tmp/bracket.plasmanest
 ./dist/plasmanest --export /tmp/bracket.plasmanest /tmp/bracket.nc
+./dist/plasmanest --export /tmp/bracket.plasmanest /tmp/bracket.nc --ignore-drc
 ./dist/plasmanest --nest /tmp/bracket.plasmanest /tmp/nested.plasmanest 10
 ```
 
