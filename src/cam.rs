@@ -2,6 +2,7 @@
 use crate::{
     geometry::{self, CURVE_TOL, Contour, EPS, P, Vertex},
     model::Project,
+    settings::UserSettings,
 };
 use anyhow::{Result, bail};
 use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
@@ -595,6 +596,15 @@ pub fn gcode_with_drc_override(
     plan: &Plan,
     allow_drc_errors: bool,
 ) -> Result<String> {
+    gcode_with_settings(project, plan, allow_drc_errors, &UserSettings::default())
+}
+
+pub fn gcode_with_settings(
+    project: &Project,
+    plan: &Plan,
+    allow_drc_errors: bool,
+    settings: &UserSettings,
+) -> Result<String> {
     project.require_cutting_parameters()?;
     if !allow_drc_errors && !plan.valid() {
         bail!("DRC must pass before exporting G-code");
@@ -603,6 +613,21 @@ pub fn gcode_with_drc_override(
     let kerf = project.material.kerf.unwrap();
     let feed = project.material.feed.unwrap();
     let pierce_delay = project.material.pierce_delay.unwrap();
+    let power = number(project.machine.torch_power);
+    let torch_on = if settings.torch_on.trim().is_empty() {
+        format!("M3 S{power} (Torch on)")
+    } else {
+        settings
+            .torch_on
+            .trim_end_matches(['\r', '\n'])
+            .replace("{torch_power}", &power)
+    };
+    let custom_off = settings.torch_off.trim_end_matches(['\r', '\n']);
+    let (torch_off, final_torch_off) = if custom_off.trim().is_empty() {
+        ("M5 (Torch off)", "M5")
+    } else {
+        (custom_off, custom_off)
+    };
     let mut out = String::new();
     if allow_drc_errors && !plan.issues.is_empty() {
         writeln!(
@@ -623,7 +648,8 @@ pub fn gcode_with_drc_override(
         number(pierce_delay)
     )?;
     // GRBL always interprets I/J relative to the arc start; no arc mode command is needed.
-    out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG94 (Feed per minute)\nG54 (Work coordinates)\nM5 (Torch off)\n");
+    out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG94 (Feed per minute)\nG54 (Work coordinates)\n");
+    writeln!(out, "{torch_off}")?;
     let origin = project.machine.origin;
     for (order, c) in plan.cuts.iter().enumerate() {
         writeln!(
@@ -642,11 +668,7 @@ pub fn gcode_with_drc_override(
             number(p.x),
             number(p.y)
         )?;
-        writeln!(
-            out,
-            "M3 S{} (Torch on)",
-            number(project.machine.torch_power)
-        )?;
+        writeln!(out, "{torch_on}")?;
         if pierce_delay > 0. {
             writeln!(out, "G4 P{} (Pierce dwell, seconds)", number(pierce_delay))?;
         }
@@ -686,8 +708,8 @@ pub fn gcode_with_drc_override(
             let p = c.exit + origin;
             writeln!(out, "G1 X{} Y{} (Lead out)", number(p.x), number(p.y))?;
         }
-        out.push_str("M5 (Torch off)\n");
+        writeln!(out, "{torch_off}")?;
     }
-    out.push_str("\nM5\nM2 (End of job)\n");
+    writeln!(out, "\n{final_torch_off}\nM2 (End of job)")?;
     Ok(out)
 }

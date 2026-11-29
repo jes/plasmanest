@@ -7,6 +7,7 @@ use plasmanest::{
     import,
     model::{KeepOut, Project},
     nesting, presets,
+    settings::UserSettings,
 };
 use std::{
     path::{Path, PathBuf},
@@ -89,6 +90,11 @@ struct RotationHandle {
     knob: Pos2,
 }
 
+struct SettingsDraft {
+    values: UserSettings,
+    save_error: Option<String>,
+}
+
 pub struct App {
     pub project: Project,
     path: Option<PathBuf>,
@@ -106,6 +112,8 @@ pub struct App {
     export_due: bool,
     export_override: Option<u64>,
     presets: presets::Store,
+    settings: Result<UserSettings, String>,
+    settings_draft: Option<SettingsDraft>,
     worker: Option<Work>,
     nest: Option<NestWork>,
     browser: Option<Browser>,
@@ -166,6 +174,9 @@ impl App {
             export_due: false,
             export_override: None,
             presets,
+            settings: UserSettings::load(&UserSettings::default_path())
+                .map_err(|e| format!("Could not load user settings: {e:#}")),
+            settings_draft: None,
             worker: None,
             nest: None,
             browser: None,
@@ -483,10 +494,7 @@ impl App {
                 if self.export_due {
                     self.export_due = false;
                     if valid {
-                        match cam::gcode(&self.project, self.plan.as_ref().unwrap()) {
-                            Ok(text) => self.browser(DialogKind::Export(text)),
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
+                        self.export_gcode(false);
                     } else {
                         self.show_issues = true;
                         self.export_override = Some(revision);
@@ -586,7 +594,11 @@ impl App {
             self.ui_scale = (self.ui_scale * (scroll * 0.002).exp()).clamp(0.7, 2.0);
             crate::desktop::set_ui_scale(ctx, self.ui_scale);
         }
-        if self.browser.is_some() || self.pending.is_some() || self.busy() {
+        if self.browser.is_some()
+            || self.pending.is_some()
+            || self.settings_draft.is_some()
+            || self.busy()
+        {
             return;
         }
         // Inspect modifiers on key events, not only the final frame state:
@@ -727,6 +739,17 @@ impl App {
                 }
                 if ui.button("Fit sheet and parts    F").clicked() {
                     self.fit = Some(ViewFit::All);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Settings…"))
+                    .clicked()
+                {
+                    self.settings_draft = Some(SettingsDraft {
+                        values: self.settings.as_ref().cloned().unwrap_or_default(),
+                        save_error: None,
+                    });
                     ui.close();
                 }
             });
@@ -2255,7 +2278,87 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
     }
+    fn export_gcode(&mut self, allow_drc_errors: bool) {
+        let result = self
+            .settings
+            .as_ref()
+            .map_err(|e| format!("{e}\nOpen Tools → Settings to save new settings."))
+            .and_then(|settings| {
+                cam::gcode_with_settings(
+                    &self.project,
+                    self.plan.as_ref().unwrap(),
+                    allow_drc_errors,
+                    settings,
+                )
+                .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(text) => self.browser(DialogKind::Export(text)),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(draft) = &mut self.settings_draft else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("user_settings")).show(ctx, |ui| {
+            ui.set_width(460.);
+            ui.heading("Settings");
+            ui.label("Torch commands apply to all projects. Leave a field blank to use its default.");
+            if let Err(error) = &self.settings {
+                ui.colored_label(RED, error);
+            }
+            ui.add_space(8.);
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() / 2.)
+                .show(ui, |ui| {
+                    ui.strong("Torch-on G-code");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.values.torch_on)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text("M3 S{torch_power}"),
+                    );
+                    ui.small("{torch_power} inserts the project's torch power.");
+                    ui.add_space(8.);
+                    ui.strong("Torch-off G-code");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.values.torch_off)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text("M5"),
+                    );
+                    ui.small("Runs before the first cut, after each cut and before the program ends.");
+                });
+            if let Some(error) = &draft.save_error {
+                ui.colored_label(RED, error);
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            match draft.values.save(&UserSettings::default_path()) {
+                Ok(()) => {
+                    self.settings = Ok(self.settings_draft.take().unwrap().values);
+                    self.message = "User settings saved".into();
+                }
+                Err(error) => draft.save_error = Some(format!("{error:#}")),
+            }
+        } else if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_draft = None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.settings_dialog(ctx);
         if let Some(revision) = self.export_override {
             let mut cancel = false;
             let mut export = false;
@@ -2290,11 +2393,7 @@ impl App {
             }
             if export {
                 self.export_override = None;
-                match cam::gcode_with_drc_override(&self.project, self.plan.as_ref().unwrap(), true)
-                {
-                    Ok(text) => self.browser(DialogKind::Export(text)),
-                    Err(e) => self.error = Some(e.to_string()),
-                }
+                self.export_gcode(true);
             } else if cancel {
                 self.export_override = None;
             }

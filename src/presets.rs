@@ -1,5 +1,8 @@
 //! User-saved cutting settings. Loading the library never selects a preset.
-use crate::model::{Material, Project, atomic_write};
+use crate::{
+    model::{Material, Project, atomic_write},
+    settings::config_path,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -33,16 +36,7 @@ pub struct Store {
 }
 impl Store {
     pub fn default_path() -> PathBuf {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_default()
-                    .join(".config")
-            })
-            .join("plasmanest/presets.json")
+        config_path("presets.json")
     }
     pub fn empty(path: PathBuf) -> Self {
         Self {

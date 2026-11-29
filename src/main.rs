@@ -3,7 +3,7 @@ mod desktop;
 mod file_picker;
 mod icons;
 use anyhow::{Context, Result, bail};
-use plasmanest::{cam, import, model::Project, nesting};
+use plasmanest::{cam, import, model::Project, nesting, settings::UserSettings};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
@@ -59,10 +59,9 @@ fn main() -> Result<()> {
                 Some("--ignore-drc") => true,
                 Some(flag) => bail!("Unknown export option {flag}"),
             };
-            plasmanest::model::atomic_write(
-                &PathBuf::from(output),
-                cam::gcode_with_drc_override(&p, &plan, override_drc)?.as_bytes(),
-            )?;
+            let settings = UserSettings::load(&UserSettings::default_path())?;
+            let code = cam::gcode_with_settings(&p, &plan, override_drc, &settings)?;
+            plasmanest::model::atomic_write(&PathBuf::from(output), code.as_bytes())?;
             println!("Wrote {output}");
             return Ok(());
         }

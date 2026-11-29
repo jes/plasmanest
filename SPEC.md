@@ -97,7 +97,7 @@ Export the same validated cutting plan shown in the preview, including kerf comp
 
 Emit ordinary G2/G3 arcs with absolute X/Y endpoints and start-relative I/J centre offsets, as GRBL expects by default. Do not emit G91.1 or G90.1.
 
-Include readable comments identifying parts, contours and the purpose of each cutting section, so the output can be inspected and individual sections understood when cutting manually. Keep the machine-specific output settings in the small machine configuration section.
+Include readable comments identifying parts, contours and the purpose of each cutting section, so the output can be inspected and individual sections understood when cutting manually. Provide global user settings for multiline torch-on and torch-off G-code. Use them for GUI and headless exports, including DRC overrides. Blank settings use the built-in GRBL commands. Allow the torch-on snippet to reference the project torch power with `{torch_power}`. Emit the torch-off snippet at the start, after each cut and before the program ends.
 
 ## Implementation
 

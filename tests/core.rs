@@ -163,6 +163,52 @@ fn explicit_drc_override_exports_generated_paths_and_records_the_issues() {
 }
 
 #[test]
+fn global_torch_commands_round_trip_and_replace_all_torch_control() {
+    use plasmanest::settings::UserSettings;
+
+    let file = Temp::new("settings.json");
+    assert_eq!(UserSettings::load(&file.0).unwrap(), UserSettings::default());
+    let settings = UserSettings {
+        torch_on: "M62 P1\nM67 E0 Q{torch_power}\n".into(),
+        torch_off: "M63 P1\nM68 E0 Q0\n".into(),
+    };
+    settings.save(&file.0).unwrap();
+    let saved = UserSettings::load(&file.0).unwrap();
+    assert_eq!(saved, settings);
+
+    let mut p = project();
+    p.machine.torch_power = 42.5;
+    add(
+        &mut p,
+        "synthetic-torch.svg",
+        vec![rect(0., 0., 30., 20.)],
+        P::new(60., 60.),
+    );
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+
+    let code = cam::gcode_with_settings(&p, &plan, false, &saved).unwrap();
+    let off = "M63 P1\nM68 E0 Q0\n";
+    assert!(code.contains(&format!("G54 (Work coordinates)\n{off}\n(Cut 1")));
+    assert!(code.contains("M62 P1\nM67 E0 Q42.5\nG4 P0.5"));
+    assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
+    assert!(code.ends_with(&format!("{off}\n{off}M2 (End of job)\n")));
+    assert!(
+        !code
+            .lines()
+            .any(|line| line.starts_with("M3") || line.starts_with("M5"))
+    );
+
+    let partial = UserSettings {
+        torch_on: " \n".into(),
+        ..saved
+    };
+    let code = cam::gcode_with_settings(&p, &plan, false, &partial).unwrap();
+    assert!(code.contains("M3 S42.5 (Torch on)\nG4 P0.5"));
+    assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
+}
+
+#[test]
 fn contour_numbers_are_unique_across_parts_copies_and_disabled_paths() {
     let mut p = project();
     let a = add(
