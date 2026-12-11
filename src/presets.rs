@@ -12,12 +12,16 @@ pub struct Preset {
     pub material: Material,
     pub lead_in: f64,
     pub lead_out: f64,
+    pub pierce_z: Option<f64>,
+    pub cutting_z: Option<f64>,
 }
 impl Preset {
     pub fn apply(&self, project: &mut Project) {
         project.material = self.material.clone();
         project.lead_in = Some(self.lead_in);
         project.lead_out = Some(self.lead_out);
+        project.pierce_z = self.pierce_z;
+        project.cutting_z = self.cutting_z;
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -63,6 +67,8 @@ impl Store {
             material: project.material.clone(),
             lead_in: project.lead_in.unwrap(),
             lead_out: project.lead_out.unwrap(),
+            pierce_z: project.pierce_z,
+            cutting_z: project.cutting_z,
         };
         preset.validate()?;
         let mut presets = self.presets.clone();

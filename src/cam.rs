@@ -724,6 +724,60 @@ fn comment(s: &str) -> String {
         .filter(|c| c.is_ascii() && !c.is_control() && *c != '(' && *c != ')')
         .collect()
 }
+
+fn probe_torch_off(snippet: &str) -> bool {
+    let Some(line) = snippet.trim().lines().next() else {
+        return false;
+    };
+    let line = line.split(';').next().unwrap_or_default();
+    let command = if let Some((command, tail)) = line.split_once('(') {
+        if !tail
+            .trim_end()
+            .strip_suffix(')')
+            .is_some_and(|c| !c.contains(['(', ')']))
+        {
+            return false;
+        }
+        command
+    } else {
+        line
+    };
+    command.trim().eq_ignore_ascii_case("M5")
+}
+
+fn probe_path_on_stock(project: &Project, cut: &Cut) -> bool {
+    let path = cut.path.samples(CURVE_TOL);
+    let clearance = if cut.path.vertices.iter().any(|v| v.bulge.abs() >= EPS) {
+        CURVE_TOL + 1e-6
+    } else {
+        1e-6
+    };
+    // A straight segment between points inside the inset sheet stays inside it.
+    if !path.iter().copied().chain([cut.pierce, cut.exit]).all(|p| {
+        p.x >= clearance
+            && p.x <= project.width - clearance
+            && p.y >= clearance
+            && p.y <= project.height - clearance
+    }) {
+        return false;
+    }
+    if project.keepouts.is_empty() {
+        return true;
+    }
+    let line = LineString::new(
+        std::iter::once(cut.pierce)
+            .chain(path)
+            .chain([cut.path.vertices[0].p, cut.exit])
+            .map(Into::into)
+            .collect(),
+    );
+    let pad = P::new(clearance, clearance);
+    project
+        .keepouts
+        .iter()
+        .all(|keepout| !line.intersects(&geometry::rectangle(keepout.min - pad, keepout.max + pad)))
+}
+
 pub fn gcode(project: &Project, plan: &Plan) -> Result<String> {
     gcode_with_drc_override(project, plan, false)
 }
@@ -744,6 +798,7 @@ pub fn gcode_with_settings(
     settings: &UserSettings,
 ) -> Result<String> {
     project.require_cutting_parameters()?;
+    settings.validate()?;
     if !allow_drc_errors && !plan.valid() {
         bail!("DRC must pass before exporting G-code");
     }
@@ -763,6 +818,13 @@ pub fn gcode_with_settings(
     } else {
         (custom_off, custom_off)
     };
+    let probe_step = (settings.contour_probing && probe_torch_off(torch_off)).then(|| {
+        let mut step = settings.contour_probe_spacing.to_string();
+        if !step.contains('.') {
+            step.push_str(".0");
+        }
+        step
+    });
     let between_contours = settings.between_contours.trim_end_matches(['\r', '\n']);
     let has_between_contours = !between_contours.trim().is_empty();
     let mut out = String::new();
@@ -778,11 +840,17 @@ pub fn gcode_with_settings(
     }
     writeln!(
         out,
-        "(Plasmanest - GRBL plasma toolpath)\n(Material: {})",
+        "(Plasmanest - GRBL plasma toolpath)\n(Plasmanest {})\n(Material: {})",
+        comment(crate::BUILD_INFO),
         comment(&project.material.name)
     )?;
     let feed = project.material.feed.unwrap_or(0.);
     let pierce_delay = project.material.pierce_delay.unwrap_or(0.);
+    let pierce_z = project.pierce_z.map(number);
+    let cutting_z = project.cutting_z.map(number);
+    let lead_z = cutting_z
+        .as_ref()
+        .map_or_else(String::new, |z| format!(" Z{z}"));
     if !plan.cuts.is_empty() {
         writeln!(
             out,
@@ -814,6 +882,9 @@ pub fn gcode_with_settings(
             number(p.x),
             number(p.y)
         )?;
+        if let Some(z) = &pierce_z {
+            writeln!(out, "G0 Z{z} (Spot mark height)")?;
+        }
         writeln!(out, "{torch_on}")?;
         writeln!(
             out,
@@ -843,20 +914,31 @@ pub fn gcode_with_settings(
             number(p.x),
             number(p.y)
         )?;
+        if let Some(z) = &pierce_z {
+            writeln!(out, "G0 Z{z} (Pierce height)")?;
+        }
         writeln!(out, "{torch_on}")?;
         if pierce_delay > 0. {
             writeln!(out, "G4 P{} (Pierce dwell, seconds)", number(pierce_delay))?;
+        }
+        let probe = probe_step
+            .as_ref()
+            .filter(|_| probe_path_on_stock(project, c));
+        if let Some(step) = probe {
+            writeln!(out, "(PW_PROBE_CONTOUR STEP_MM={step})")?;
         }
         let vs = &c.path.vertices;
         let start = vs[0].p + origin;
         if c.pierce.distance(vs[0].p) > EPS {
             writeln!(
                 out,
-                "G1 X{} Y{} F{} (Lead in)",
+                "G1 X{} Y{}{lead_z} F{} (Lead in)",
                 number(start.x),
                 number(start.y),
                 number(feed)
             )?;
+        } else if let Some(z) = &cutting_z {
+            writeln!(out, "G1 Z{z} F{} (Cutting height)", number(feed))?;
         } else {
             writeln!(out, "F{}", number(feed))?;
         }
@@ -882,6 +964,9 @@ pub fn gcode_with_settings(
         if c.exit.distance(vs[0].p) > EPS {
             let p = c.exit + origin;
             writeln!(out, "G1 X{} Y{} (Lead out)", number(p.x), number(p.y))?;
+        }
+        if probe.is_some() {
+            writeln!(out, "(PW_END_CONTOUR)")?;
         }
         writeln!(out, "{torch_off}")?;
     }

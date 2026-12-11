@@ -521,6 +521,8 @@ fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
     configured.lead_in = Some(0.);
     configured.lead_out = Some(0.);
     configured.material.pierce_delay = Some(0.);
+    configured.pierce_z = Some(3.);
+    configured.cutting_z = Some(1.25);
     store.save(&configured).unwrap();
     configured.material.feed = Some(1700.);
     store.save(&configured).unwrap();
@@ -533,6 +535,7 @@ fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
     assert_eq!(fresh.material.feed, Some(1700.));
     assert_eq!(fresh.material.pierce_delay, Some(0.));
     assert_eq!((fresh.lead_in, fresh.lead_out), (Some(0.), Some(0.)));
+    assert_eq!((fresh.pierce_z, fresh.cutting_z), (Some(3.), Some(1.25)));
     assert_eq!(fresh.width, 400.);
     assert!(fresh.instances.is_empty());
     let old_project_numbers = serde_json::to_vec(&configured).unwrap();
@@ -541,6 +544,12 @@ fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
     assert_eq!(roundtrip.lead_in, Some(0.));
     assert!(store.save(&Project::default()).is_err());
     assert_eq!(store.presets.len(), 1);
+
+    configured.cutting_z = None;
+    store.save(&configured).unwrap();
+    let reloaded = Store::load(file.0.clone()).unwrap();
+    reloaded.presets[0].apply(&mut fresh);
+    assert_eq!((fresh.pierce_z, fresh.cutting_z), (Some(3.), None));
 }
 
 #[test]
@@ -710,6 +719,7 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
         torch_on: "M62 P1\nM67 E0 Q{torch_power}\n".into(),
         torch_off: "M63 P1\nM68 E0 Q0\n".into(),
         between_contours: "G4 P1".into(),
+        ..Default::default()
     };
     settings.save(&file.0).unwrap();
     let saved = UserSettings::load(&file.0).unwrap();
@@ -733,6 +743,7 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
     assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
     assert!(code.ends_with(&format!("{off}\n{off}M2 (End of job)\n")));
     assert!(!code.lines().any(|line| line == "G4 P1"));
+    assert!(!code.contains("PW_PROBE_CONTOUR"));
     assert!(
         !code
             .lines()
@@ -746,6 +757,153 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
     let code = cam::gcode_with_settings(&p, &plan, false, &partial).unwrap();
     assert!(code.contains("M3 S42.5 (Torch on)\nG4 P0.5"));
     assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
+}
+
+#[test]
+fn contour_probe_requests_wrap_cuts_and_respect_global_settings_and_stock() {
+    use plasmanest::settings::UserSettings;
+
+    let legacy = Temp::write("json", r#"{"torch_off":"M5"}"#);
+    let mut settings = UserSettings::load(&legacy.0).unwrap();
+    assert!(settings.contour_probing);
+    assert_eq!(settings.contour_probe_spacing, 50.);
+    settings.contour_probe_spacing = 37.5;
+    settings.save(&legacy.0).unwrap();
+    assert_eq!(UserSettings::load(&legacy.0).unwrap(), settings);
+
+    let mut p = project();
+    add(
+        &mut p,
+        "synthetic-probe.svg",
+        vec![
+            rect(0., 0., 40., 30.),
+            Contour::circle(P::new(15., 12.), 1.),
+        ],
+        P::new(60., 60.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did)
+        .overrides
+        .entry(1)
+        .or_default()
+        .spot_mark = true;
+    add(
+        &mut p,
+        "synthetic-arc-probe.svg",
+        vec![Contour::circle(P::new(0., 0.), 12.)],
+        P::new(120., 60.),
+    );
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    let default = cam::gcode(&p, &plan).unwrap();
+    assert!(default.contains(&format!("(Plasmanest {})\n", plasmanest::BUILD_INFO)));
+    assert_eq!(
+        default.matches("(PW_PROBE_CONTOUR STEP_MM=50.0)").count(),
+        2
+    );
+    let code = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    let marker = "(PW_PROBE_CONTOUR STEP_MM=37.5)";
+    assert_eq!(code.matches(marker).count(), 2);
+    assert_eq!(code.matches("(PW_END_CONTOUR)").count(), 2);
+    assert!(code.contains(&format!(
+        "(Move to pierce point)\nM3 S1000 (Torch on)\nG4 P0.5 (Pierce dwell, seconds)\n{marker}"
+    )));
+    assert!(code.contains("(PW_END_CONTOUR)\nM5"));
+    assert!(!code.split("(Cut ").next().unwrap().contains(marker));
+
+    let torch_on = "G4 P2\nM65 P3\nM3 S12\nG4 P0.2\nM64 P3\nM67 E0 Q2";
+    let custom = UserSettings {
+        torch_on: torch_on.into(),
+        torch_off: "M5\nG0 Z12".into(),
+        ..settings.clone()
+    };
+    let sequenced = cam::gcode_with_settings(&p, &plan, false, &custom).unwrap();
+    assert_eq!(sequenced.matches(marker).count(), 2);
+    assert!(sequenced.contains(&format!(
+        "(Move to pierce point)\n{torch_on}\nG4 P0.5 (Pierce dwell, seconds)\n{marker}\n"
+    )));
+    assert!(sequenced.contains("(PW_END_CONTOUR)\nM5\nG0 Z12"));
+    assert!(
+        code.lines()
+            .any(|line| line.starts_with("G2 ") || line.starts_with("G3 "))
+    );
+
+    let pierce = plan.cuts[0].pierce;
+    let pad = P::new(0.1, 0.1);
+    p.keepouts.push(plasmanest::model::KeepOut {
+        name: "Synthetic gap".into(),
+        min: pierce - pad,
+        max: pierce + pad,
+    });
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    let restricted = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    assert_eq!(restricted.matches(marker).count(), 1);
+
+    settings.contour_probing = false;
+    let disabled = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    assert_eq!(
+        disabled,
+        restricted
+            .replace(&format!("{marker}\n"), "")
+            .replace("(PW_END_CONTOUR)\n", "")
+    );
+    settings.contour_probe_spacing = 0.;
+    assert!(settings.save(&legacy.0).is_err());
+}
+
+#[test]
+fn z_heights_pierce_before_ignition_and_ramp_to_cutting_height_on_the_lead() {
+    let mut p = project();
+    add(
+        &mut p,
+        "synthetic-height-ramp.svg",
+        vec![
+            rect(0., 0., 30., 20.),
+            Contour::circle(P::new(15., 10.), 1.),
+        ],
+        P::new(65., 70.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did)
+        .overrides
+        .entry(1)
+        .or_default()
+        .spot_mark = true;
+    let default = cam::gcode(&p, &cam::build(&p)).unwrap();
+    assert!(!default.contains(" Z"));
+    p.pierce_z = Some(3.);
+    p.cutting_z = Some(1.25);
+    let project_file = Temp::new("plasmanest");
+    p.save(&project_file.0).unwrap();
+    let mut p = Project::load(&project_file.0).unwrap();
+    assert_eq!(p.pierce_z, Some(3.));
+    assert_eq!(p.cutting_z, Some(1.25));
+
+    let plan = cam::build(&p);
+    let code = cam::gcode(&p, &plan).unwrap();
+    assert!(code.contains("(Move to spot mark)\nG0 Z3 (Spot mark height)\nM3 S1000"));
+    assert!(code.contains(
+        "(Move to pierce point)\nG0 Z3 (Pierce height)\nM3 S1000 (Torch on)\nG4 P0.5 (Pierce dwell, seconds)\n(PW_PROBE_CONTOUR STEP_MM=50.0)\nG1 X"
+    ));
+    let ramp = code
+        .lines()
+        .find(|line| line.ends_with("(Lead in)"))
+        .unwrap();
+    assert!(ramp.starts_with("G1 X") && ramp.contains(" Z1.25 F1500"));
+    assert_eq!(code.matches("Z1.25").count(), 1);
+    assert!(
+        code.lines()
+            .skip_while(|line| *line != ramp)
+            .nth(1)
+            .unwrap()
+            .starts_with("G1 X")
+    );
+
+    p.lead_in = Some(0.);
+    let no_lead = cam::gcode(&p, &cam::build(&p)).unwrap();
+    assert!(no_lead.contains("G1 Z1.25 F1500 (Cutting height)\nG1 X"));
+    assert!(!no_lead.contains("(Lead in)"));
 }
 
 #[test]
@@ -790,10 +948,11 @@ fn between_contour_gcode_runs_only_between_exported_ignitions() {
         assert!(block.contains(kind));
         assert_eq!(block.lines().filter(|line| *line == "M3").count(), 1);
     }
-    for block in &blocks[..3] {
+    for block in &blocks[..2] {
         assert!(block.ends_with("M5\n"));
     }
-    assert!(blocks[3].ends_with("M5\n\nM5\nM2 (End of job)\n"));
+    assert!(blocks[2].ends_with("(PW_END_CONTOUR)\nM5\n"));
+    assert!(blocks[3].ends_with("(PW_END_CONTOUR)\nM5\n\nM5\nM2 (End of job)\n"));
 
     settings.between_contours = " \n\r\n".into();
     let blank = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();

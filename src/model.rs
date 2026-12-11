@@ -111,6 +111,10 @@ pub struct Project {
     pub lead_in: Option<f64>,
     #[serde(default)]
     pub lead_out: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pierce_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_z: Option<f64>,
     pub material: Material,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library: Vec<Material>,
@@ -131,6 +135,8 @@ impl Default for Project {
             spot_mark_dwell: default_spot_mark_dwell(),
             lead_in: Some(5.0),
             lead_out: Some(1.0),
+            pierce_z: None,
+            cutting_z: None,
             material: Material::default(),
             library: vec![],
             machine: Machine::default(),
@@ -326,6 +332,13 @@ impl Project {
         ensure!(
             self.spot_mark_dwell.is_finite() && self.spot_mark_dwell >= 0.,
             "Spot mark dwell must be finite and nonnegative"
+        );
+        ensure!(
+            [self.pierce_z, self.cutting_z]
+                .into_iter()
+                .flatten()
+                .all(f64::is_finite),
+            "Pierce and cutting Z heights must be finite"
         );
         ensure!(
             self.material

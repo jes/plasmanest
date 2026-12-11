@@ -1390,6 +1390,7 @@ impl App {
                 &mut self.project.material.kerf,
                 " mm",
                 0.0..=100.0,
+                "Required",
             );
             changed |= optional_field(
                 ui,
@@ -1397,6 +1398,7 @@ impl App {
                 &mut self.project.material.feed,
                 " mm/min",
                 0.1..=100_000.0,
+                "Required",
             );
             changed |= optional_field(
                 ui,
@@ -1404,6 +1406,7 @@ impl App {
                 &mut self.project.material.pierce_delay,
                 " s",
                 0.0..=300.0,
+                "Required",
             );
             if ui.button("Save / update preset").clicked() {
                 match self.presets.save(&self.project) {
@@ -1419,6 +1422,7 @@ impl App {
                 &mut self.project.lead_in,
                 " mm",
                 0.0..=1000.0,
+                "Required",
             );
             changed |= optional_field(
                 ui,
@@ -1426,11 +1430,29 @@ impl App {
                 &mut self.project.lead_out,
                 " mm",
                 0.0..=1000.0,
+                "Required",
             );
             ui.collapsing("G-code options", |ui| {
                 changed |= field(ui, "Max deviation", &mut self.project.gcode_deviation,
                     " mm", 0.01, 0.0..=10.);
                 ui.small("Simplify short line segments for smaller G-code. Zero disables it; arcs and start points are preserved.");
+                changed |= optional_field(
+                    ui,
+                    "Pierce Z",
+                    &mut self.project.pierce_z,
+                    " mm",
+                    f64::MIN..=f64::MAX,
+                    "Unset",
+                );
+                changed |= optional_field(
+                    ui,
+                    "Cutting Z",
+                    &mut self.project.cutting_z,
+                    " mm",
+                    f64::MIN..=f64::MAX,
+                    "Unset",
+                );
+                ui.small("Heights are relative to the nominal plate surface. Cutting Z is reached during the lead-in.");
             });
             changed |= field(
                 ui,
@@ -1532,6 +1554,7 @@ fn optional_field(
     value: &mut Option<f64>,
     suffix: &str,
     range: std::ops::RangeInclusive<f64>,
+    hint: &str,
 ) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
@@ -1547,7 +1570,7 @@ fn optional_field(
                 egui::TextEdit::singleline(&mut text)
                     .id(id)
                     .desired_width(85.)
-                    .hint_text("Required"),
+                    .hint_text(hint),
             );
             if response.changed() {
                 *value = text
@@ -2693,6 +2716,19 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() / 2.)
                 .show(ui, |ui| {
+                    ui.checkbox(&mut draft.values.contour_probing, "Export contour probing requests");
+                    ui.add_enabled_ui(draft.values.contour_probing, |ui| {
+                        field(
+                            ui,
+                            "Probe spacing",
+                            &mut draft.values.contour_probe_spacing,
+                            " mm",
+                            1.,
+                            0.001..=f64::MAX,
+                        );
+                    });
+                    ui.small("Maximum distance between plasma-wifi probe samples along each cut.");
+                    ui.add_space(8.);
                     ui.strong("Torch-on G-code");
                     ui.add(
                         egui::TextEdit::multiline(&mut draft.values.torch_on)
