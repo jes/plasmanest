@@ -74,6 +74,15 @@ impl Store {
         } else {
             presets.push(preset);
         }
+        self.persist(presets)
+    }
+    pub fn delete(&mut self, index: usize) -> Result<()> {
+        ensure!(index < self.presets.len(), "Preset no longer exists");
+        let mut presets = self.presets.clone();
+        presets.remove(index);
+        self.persist(presets)
+    }
+    fn persist(&mut self, presets: Vec<Preset>) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).context("Create preset directory")?;
         }

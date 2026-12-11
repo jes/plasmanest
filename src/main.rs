@@ -33,8 +33,9 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "{} cuts; {:.1} mm cutting; {} DRC issues",
+                "{} cuts; {} spot marks; {:.1} mm cutting; {} DRC issues",
                 plan.cuts.len(),
+                plan.spot_marks.len(),
                 plan.length,
                 plan.issues.len()
             );

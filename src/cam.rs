@@ -30,15 +30,25 @@ pub struct Cut {
     pub depth: usize,
     pub nominal: Polygon,
 }
+#[derive(Clone, Debug)]
+pub struct SpotMark {
+    pub instance: u64,
+    pub contour: usize,
+    pub point: P,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub cuts: Vec<Cut>,
+    pub spot_marks: Vec<SpotMark>,
     pub issues: Vec<Issue>,
     pub length: f64,
 }
 impl Plan {
     pub fn valid(&self) -> bool {
-        self.issues.is_empty() && !self.cuts.is_empty()
+        self.issues.is_empty() && self.has_operations()
+    }
+    pub fn has_operations(&self) -> bool {
+        !self.cuts.is_empty() || !self.spot_marks.is_empty()
     }
 }
 fn issue(
@@ -182,7 +192,7 @@ fn lead_valid(
     a: P,
     b: P,
     good: &MultiPolygon,
-    contours: &[Contour],
+    contours: &[&Contour],
     width: f64,
     sheet: &Polygon,
 ) -> bool {
@@ -229,7 +239,7 @@ pub fn build(project: &Project) -> Plan {
     let kerf = project.material.kerf.unwrap_or(0.);
     let enabled: Vec<_> = project.instances.iter().filter(|i| i.enabled).collect();
     if enabled.is_empty() {
-        issue(&mut plan, None, None, "No enabled parts to cut");
+        issue(&mut plan, None, None, "No enabled parts");
         return plan;
     }
     let sheet = geometry::rectangle(P::default(), P::new(project.width, project.height));
@@ -245,6 +255,7 @@ pub fn build(project: &Project) -> Plan {
         return plan;
     }
     let mut shapes = Vec::new();
+    let mut cut_groups = Vec::new();
     for i in &enabled {
         let d = project.definition(i.definition);
         let contours = project.contours(i);
@@ -256,7 +267,13 @@ pub fn build(project: &Project) -> Plan {
                 "Reload changed contours: review or clear contour overrides",
             );
         }
+        let mut indices: Vec<usize> = Vec::new();
         for (ci, c) in contours.iter().enumerate() {
+            let spot_mark = d.is_spot_mark(ci);
+            let preceding_cuts = indices.len();
+            if !spot_mark {
+                indices.push(ci);
+            }
             if !c.closed {
                 issue(
                     &mut plan,
@@ -270,18 +287,58 @@ pub fn build(project: &Project) -> Plan {
                 issue(&mut plan, Some(i.id), Some(ci), "Degenerate contour");
                 continue;
             }
-            if !c.polygon_geo().is_valid() {
+            let polygon = c.polygon_geo();
+            if !polygon.is_valid() {
                 issue(
                     &mut plan,
                     Some(i.id),
                     Some(ci),
                     "Self-intersecting or invalid contour",
                 );
+                if spot_mark {
+                    continue;
+                }
             }
-            for (cj, other) in contours.iter().enumerate().take(ci) {
-                if c.polygon_geo()
+            if spot_mark {
+                let Some(point) = c.perimeter_centroid() else {
+                    issue(
+                        &mut plan,
+                        Some(i.id),
+                        Some(ci),
+                        "Invalid spot mark centroid",
+                    );
+                    continue;
+                };
+                let p = geo::Point::new(point.x, point.y);
+                if !usable.intersects(&p) {
+                    issue(
+                        &mut plan,
+                        Some(i.id),
+                        Some(ci),
+                        "Spot mark violates the sheet-edge margin",
+                    );
+                }
+                for k in &project.keepouts {
+                    if geometry::rectangle(k.min, k.max).intersects(&p) {
+                        issue(
+                            &mut plan,
+                            Some(i.id),
+                            Some(ci),
+                            format!("Spot mark overlaps keep-out: {}", k.name),
+                        );
+                    }
+                }
+                plan.spot_marks.push(SpotMark {
+                    instance: i.id,
+                    contour: ci,
+                    point,
+                });
+                continue;
+            }
+            for &cj in &indices[..preceding_cuts] {
+                if polygon
                     .exterior()
-                    .intersects(other.polygon_geo().exterior())
+                    .intersects(contours[cj].polygon_geo().exterior())
                 {
                     issue(
                         &mut plan,
@@ -292,8 +349,13 @@ pub fn build(project: &Project) -> Plan {
                 }
             }
         }
-        let shape = geometry::material(&contours);
-        if shape.0.is_empty() {
+        let cutting: Vec<_> = contours
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ci, c)| (!d.is_spot_mark(ci)).then_some(c))
+            .collect();
+        let shape = geometry::material(&cutting);
+        if shape.0.is_empty() && (!cutting.is_empty() || d.contours.is_empty()) {
             issue(
                 &mut plan,
                 Some(i.id),
@@ -328,15 +390,19 @@ pub fn build(project: &Project) -> Plan {
             }
         }
         shapes.push(shape);
+        cut_groups.push((indices, cutting));
     }
     for a in 0..enabled.len() {
         for b in 0..a {
+            if shapes[a].0.is_empty() || shapes[b].0.is_empty() {
+                continue;
+            }
             let overlap = shapes[a].intersection(&shapes[b]).unsigned_area() > 1e-7;
             let gap = Euclidean.distance(&shapes[a], &shapes[b]);
-            let curved = project
-                .contours(enabled[a])
+            let curved = cut_groups[a]
+                .1
                 .iter()
-                .chain(project.contours(enabled[b]).iter())
+                .chain(&cut_groups[b].1)
                 .any(|c| c.vertices.iter().any(|v| v.bulge.abs() > EPS));
             let uncertainty = if curved { 2. * CURVE_TOL } else { 0. };
             if overlap || gap + EPS < project.margin + uncertainty {
@@ -359,16 +425,20 @@ pub fn build(project: &Project) -> Plan {
         }
     }
     let good = geo::algorithm::bool_ops::unary_union(shapes.iter());
-    let nominal_contours: Vec<_> = enabled.iter().flat_map(|i| project.contours(i)).collect();
+    let nominal_contours: Vec<_> = cut_groups
+        .iter()
+        .flat_map(|(_, cuts)| cuts.iter())
+        .collect();
     for (ix, i) in enabled.iter().enumerate() {
         let d = project.definition(i.definition);
-        let contours = project.contours(i);
-        let depths = geometry::contour_depths(&contours);
-        for (ci, c) in contours.iter().enumerate() {
-            if !c.closed || c.vertices.len() < 2 || !c.polygon_geo().is_valid() {
+        let (indices, contours) = &cut_groups[ix];
+        let depths = geometry::contour_depths(contours);
+        for ((&ci, c), local_depth) in indices.iter().zip(contours).zip(depths) {
+            let nominal = c.polygon_geo();
+            if !c.closed || c.vertices.len() < 2 || !nominal.is_valid() {
                 continue;
             }
-            let outer = depths[ci].is_multiple_of(2);
+            let outer = local_depth.is_multiple_of(2);
             let oriented = if (c.area() < 0.) == outer {
                 c.clone()
             } else {
@@ -406,7 +476,13 @@ pub fn build(project: &Project) -> Plan {
                 .unwrap_or(project.lead_out.unwrap_or(0.));
             let manual = override_.and_then(|o| o.start).map(|p| {
                 Contour::polygon([p])
-                    .transformed(d.pivot, i.position, d.scale, d.mirror, d.rotation + i.angle)
+                    .transformed_xy(
+                        d.pivot,
+                        i.position,
+                        d.scales(),
+                        d.mirror,
+                        d.rotation + i.angle,
+                    )
                     .vertices[0]
                     .p
             });
@@ -498,13 +574,13 @@ pub fn build(project: &Project) -> Plan {
                     );
                 }
             }
-            let mut depth = depths[ci];
-            for (j, other) in enabled.iter().enumerate() {
+            let mut depth = local_depth;
+            for (j, (_, rings)) in cut_groups.iter().enumerate() {
                 if j == ix {
                     continue;
                 }
-                for ring in project.contours(other) {
-                    if ring.polygon_geo().contains(&c.polygon_geo()) {
+                for ring in rings {
+                    if ring.polygon_geo().contains(&nominal) {
                         depth += 1;
                     }
                 }
@@ -517,9 +593,12 @@ pub fn build(project: &Project) -> Plan {
                 pierce,
                 exit,
                 depth,
-                nominal: c.polygon_geo(),
+                nominal,
             });
         }
+    }
+    if plan.cuts.is_empty() {
+        return plan;
     }
     // Strict containment defines a DAG; descending depth is a valid topological order.
     plan.cuts.sort_by(|a, b| {
@@ -544,6 +623,65 @@ pub fn build(project: &Project) -> Plan {
                     Some(ci),
                     "Kerf sweeps of neighbouring cutting paths overlap",
                 );
+            }
+        }
+    }
+    // Simplify the shared preview/export plan, after compensation and start/lead
+    // selection. Originals have already undergone full DRC above. A candidate
+    // may use the requested surface tolerance, but cannot introduce collisions
+    // or change nesting relationships; in those cases retain the original.
+    if project.gcode_deviation > 0. {
+        let protected: Vec<_> = shapes
+            .iter()
+            .map(|shape| shape.buffer(-project.gcode_deviation - 2. * CURVE_TOL))
+            .collect();
+        let mut polygons: Vec<_> = plan.cuts.iter().map(|c| c.path.polygon_geo()).collect();
+        let mut lines: Vec<_> = plan.cuts.iter().map(|c| closed_line(&c.path)).collect();
+        let curved: Vec<_> = plan
+            .cuts
+            .iter()
+            .map(|c| c.path.vertices.iter().any(|v| v.bulge != 0.))
+            .collect();
+        for index in 0..plan.cuts.len() {
+            let cut = &plan.cuts[index];
+            // Reserve the six-decimal output rounding error within the budget.
+            let candidate =
+                geometry::simplify_cut(&cut.path, (project.gcode_deviation - 1e-6).max(0.));
+            if candidate.vertices.len() >= cut.path.vertices.len() {
+                continue;
+            }
+            let polygon = candidate.polygon_geo();
+            let line = closed_line(&candidate);
+            // Include the curve approximation uncertainty in clearance checks.
+            let swept = line.buffer(kerf / 2. + 2. * CURVE_TOL);
+            let own = enabled.iter().position(|i| i.id == cut.instance).unwrap();
+            if swept
+                .difference(&MultiPolygon::new(vec![sheet.clone()]))
+                .unsigned_area()
+                > 1e-7
+                || swept.intersection(&protected[own]).unsigned_area() > 0.001
+                || shapes
+                    .iter()
+                    .enumerate()
+                    .any(|(j, shape)| j != own && swept.intersection(shape).unsigned_area() > 1e-7)
+            {
+                continue;
+            }
+            let compatible = (0..plan.cuts.len()).filter(|&j| j != index).all(|j| {
+                let uncertainty = if curved[index] || curved[j] {
+                    2. * CURVE_TOL
+                } else {
+                    0.
+                };
+                !line.intersects(&lines[j])
+                    && Euclidean.distance(&line, &lines[j]) + EPS >= kerf + uncertainty
+                    && polygon.contains(&polygons[j]) == polygons[index].contains(&polygons[j])
+                    && polygons[j].contains(&polygon) == polygons[j].contains(&polygons[index])
+            });
+            if compatible {
+                plan.cuts[index].path = candidate;
+                lines[index] = line;
+                polygons[index] = polygon;
             }
         }
     }
@@ -609,10 +747,7 @@ pub fn gcode_with_settings(
     if !allow_drc_errors && !plan.valid() {
         bail!("DRC must pass before exporting G-code");
     }
-    anyhow::ensure!(!plan.cuts.is_empty(), "No cutting paths could be generated");
-    let kerf = project.material.kerf.unwrap();
-    let feed = project.material.feed.unwrap();
-    let pierce_delay = project.material.pierce_delay.unwrap();
+    anyhow::ensure!(plan.has_operations(), "No toolpaths could be generated");
     let power = number(project.machine.torch_power);
     let torch_on = if settings.torch_on.trim().is_empty() {
         format!("M3 S{power} (Torch on)")
@@ -628,6 +763,8 @@ pub fn gcode_with_settings(
     } else {
         (custom_off, custom_off)
     };
+    let between_contours = settings.between_contours.trim_end_matches(['\r', '\n']);
+    let has_between_contours = !between_contours.trim().is_empty();
     let mut out = String::new();
     if allow_drc_errors && !plan.issues.is_empty() {
         writeln!(
@@ -641,17 +778,55 @@ pub fn gcode_with_settings(
     }
     writeln!(
         out,
-        "(Plasmanest - GRBL plasma toolpath)\n(Material: {})\n(Kerf {} mm; feed {} mm/min; pierce delay {} s)",
-        comment(&project.material.name),
-        number(kerf),
-        number(feed),
-        number(pierce_delay)
+        "(Plasmanest - GRBL plasma toolpath)\n(Material: {})",
+        comment(&project.material.name)
     )?;
-    // GRBL always interprets I/J relative to the arc start; no arc mode command is needed.
+    let feed = project.material.feed.unwrap_or(0.);
+    let pierce_delay = project.material.pierce_delay.unwrap_or(0.);
+    if !plan.cuts.is_empty() {
+        writeln!(
+            out,
+            "(Kerf {} mm; feed {} mm/min; pierce delay {} s)\n(G-code line simplification: max deviation {} mm)",
+            number(project.material.kerf.unwrap_or(0.)),
+            number(feed),
+            number(pierce_delay),
+            number(project.gcode_deviation)
+        )?;
+    }
     out.push_str("G21 (Millimetres)\nG17 (XY plane)\nG90 (Absolute positions)\nG94 (Feed per minute)\nG54 (Work coordinates)\n");
     writeln!(out, "{torch_off}")?;
     let origin = project.machine.origin;
+    // Mark while the plate and any future cutouts are still in place.
+    for (order, mark) in plan.spot_marks.iter().enumerate() {
+        if has_between_contours && order > 0 {
+            writeln!(out, "{between_contours}")?;
+        }
+        writeln!(
+            out,
+            "\n(Spot mark: instance {}; contour {})",
+            mark.instance,
+            project.contour_number(mark.instance, mark.contour),
+        )?;
+        let p = mark.point + origin;
+        writeln!(
+            out,
+            "G0 X{} Y{} (Move to spot mark)",
+            number(p.x),
+            number(p.y)
+        )?;
+        writeln!(out, "{torch_on}")?;
+        writeln!(
+            out,
+            "G4 P{} (Spot mark dwell, seconds)",
+            number(project.spot_mark_dwell)
+        )?;
+        writeln!(out, "{torch_off}")?;
+    }
+    // GRBL always interprets I/J relative to the arc start.
     for (order, c) in plan.cuts.iter().enumerate() {
+        if has_between_contours && (order > 0 || !plan.spot_marks.is_empty()) {
+            writeln!(out, "{between_contours}")?;
+        }
         writeln!(
             out,
             "\n(Cut {}: {}; instance {}; contour {}; containment depth {})",

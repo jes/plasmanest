@@ -35,7 +35,9 @@ Dragging a part translates it as a whole. Selecting it enables toolbar actions f
 
 Show a draggable rotation handle on the selected part, rotating around its transform pivot and applying the shared manual rotation to linked copies. Shift-drag snaps to 15-degree increments; Escape cancels; releasing the drag creates one undo step and triggers DRC. Right-clicking a part or file-list entry offers scale, rotate, mirror, linked/independent copies, add copies, unlink, fit, enable/disable, reload and delete. Right-button dragging still pans.
 
-Use one job-wide contour numbering scheme on the canvas, in the contour dropdown, in DRC messages and in output comments. Numbers follow instance/contour order independently of cutting order and include invalid and disabled contours. Highlight the selected contour distinctly over the toolpath preview and label it “Contour N”. Clicking a DRC issue selects its part and contour and fits the affected part, including generated leads, into the available canvas. Global issues fit the overall job.
+Show scale handles on the selected part's oriented bounding frame. Corner drags preserve the existing X:Y scale ratio; Shift permits independent X/Y changes. Side handles change only their corresponding local axis, including on rotated or mirrored parts. Scaling acts about the transform pivot and updates linked copies. Display the absolute X/Y factors relative to the imported geometry on the canvas and in numeric controls, with reset-to-1.0× actions for either axis and both axes. Drag release creates one undo step and runs DRC; Escape cancels. Keep source geometry unchanged. Preserve analytic arcs under uniform scale; nonuniformly scaled circular arcs become ellipses approximated within the physical curve tolerance. Returning to uniform scale restores the source arcs.
+
+Use one job-wide contour numbering scheme on the canvas, in the contour dropdown, in DRC messages and in output comments. Numbers follow instance/contour order independently of cutting order and include invalid and disabled contours. Clicking an outline selects its contour and part. Highlight the selected contour, label it “Contour N”, and use a distinct toolpath color. Clicking a DRC issue selects its part and contour and fits the affected part, including generated leads, into the available canvas. Global issues fit the overall job.
 
 The left sidebar lists imported files and their instances, with enabled-for-cutting eye icons, selection and DRC status. Disabled entries use a crossed-out eye and subdued styling, while their parts remain visible and selectable on the canvas. Provide Reload from disk for each import in its properties or context menu.
 
@@ -43,7 +45,9 @@ Provide an Add copies action beside the selected file, with a count and a Linked
 
 With no part selected, show project properties in the right sidebar: sheet dimensions, material preset and cutting settings, including default lead-in/out lengths. Provide a way to return to project properties while a part is selected. Include canvas tools for marking keep-out regions and controls for showing cutting paths, leads and travel moves.
 
-New projects have no material selected and empty kerf, feed, pierce delay and lead-in/out fields. Explicit zero values are distinct from unset fields. Projects with incomplete settings can be saved, imported and arranged, but G-code requires all cutting parameters. Let users save named cutting presets in their user configuration, including leads, and explicitly load them in future projects. Do not automatically select a preset. Existing projects retain their saved parameters.
+New projects have a 5 mm lead-in and a 1 mm lead-out. They start with no material selected and empty kerf, feed and pierce delay fields. Explicit zero values are distinct from unset fields. Projects with incomplete settings can be saved, imported and arranged, but G-code requires all cutting parameters. Let users save named cutting presets in their user configuration, including leads, and explicitly load them in future projects. Do not automatically select a preset. Existing projects retain their saved parameters.
+
+Provide a delete button alongside each saved preset in the preset dropdown. Persist deletion without changing the current project's settings or applying another preset.
 
 ### Nesting, checking and export
 
@@ -95,9 +99,17 @@ Initially provide one built-in GRBL-compatible post-processor, targeting the exi
 
 Export the same validated cutting plan shown in the preview, including kerf compensation, leads, feed rates, torch control, pierce delays and containment-based cut order. Exclude disabled parts. Use millimetres and explicit positioning modes, and preserve supported circular arc moves rather than unnecessarily flattening them.
 
+Allow each closed contour to be used for spot marking. Compute the length-weighted centroid of its nominal perimeter in sheet coordinates and display it as a point in the toolpath preview. Execute all marks before the first cut. For each mark, rapid to its point, turn the torch on, dwell for the project's spot mark dwell (default 0.25 seconds), and turn the torch off. Require cutting parameters for jobs that include cuts.
+
+For smaller G-code, simplify straight-segment runs in the compensated cutting plan with a project-specific maximum deviation, defaulting to 0.1 mm; zero disables simplification. Expose this in Project properties → G-code options. Use a Douglas–Peucker-style subdivision that checks every original intervening vertex against the finite replacement segment, rather than repeatedly accumulating local midpoint errors. Reserve output-rounding error within this budget. Preserve start points, incident segments/lead tangents and analytic arcs exactly. Keep the imported geometry, transforms and nominal nesting shapes unchanged. This is an additional deviation allowance from the unsimplified compensated paths, separate from curve tessellation and conservative nesting tolerances.
+
+Retain original DRC findings. Reject simplification if it degenerates or self-intersects a contour, crosses an analytic arc, changes winding/containment relationships, violates sheet/other-part clearances, or creates overlapping kerf sweeps; retain the unsimplified contour in those cases. The requested allowance permits small surface changes to the same part, while protecting material beyond that allowance. Keep containment-based cut order and existing pierce/lead endpoints, and calculate preview, exported moves and path length from the same final plan.
+
 Emit ordinary G2/G3 arcs with absolute X/Y endpoints and start-relative I/J centre offsets, as GRBL expects by default. Do not emit G91.1 or G90.1.
 
 Include readable comments identifying parts, contours and the purpose of each cutting section, so the output can be inspected and individual sections understood when cutting manually. Provide global user settings for multiline torch-on and torch-off G-code. Use them for GUI and headless exports, including DRC overrides. Blank settings use the built-in GRBL commands. Allow the torch-on snippet to reference the project torch power with `{torch_power}`. Emit the torch-off snippet at the start, after each cut and before the program ends.
+
+Provide optional global multiline between-contour G-code. Emit it after the torch-off commands for every cut or spot mark that has a following operation, before the rapid move to that operation.
 
 ## Implementation
 

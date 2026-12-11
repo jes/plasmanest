@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
 
         assert p["width"] == 400 and p["height"] == 300
         assert all(p["material"][key] is None for key in ("kerf", "feed", "pierce_delay"))
-        assert p["lead_in"] is None and p["lead_out"] is None
+        assert p["lead_in"] == 5 and p["lead_out"] == 1
         # Geometry-only imports remain incomplete until cutting values are supplied.
         p["material"] = dict(name="Synthetic smoke settings", kerf=1.2, feed=1500, pierce_delay=0.5)
         p["lead_in"], p["lead_out"] = 3, 0
@@ -220,12 +220,38 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         enter_path(blank_project)
         blank = json.loads(blank_project.read_text())
         assert all(blank["material"][k] is None for k in ("kerf", "feed", "pierce_delay"))
-        assert blank["lead_in"] is None and blank["lead_out"] is None
+        assert blank["lead_in"] == 5 and blank["lead_out"] == 1
+        assert blank["gcode_deviation"] == 0.1
+        click(1000, 528)  # G-code options
+        click(1130, 560)  # Max deviation
+        key("ctrl+a")
+        command("type", "--clearmodifiers", "0")
+        key("Return")
+        key("ctrl+s")
+        wait(lambda: json.loads(blank_project.read_text())["gcode_deviation"] == 0,
+             "G-code simplification setting did not save")
         click(1010, 248)  # Load saved preset
         click(1010, 281)  # explicitly choose the saved synthetic settings
         key("ctrl+s")
         wait(lambda: json.loads(blank_project.read_text())["material"]["feed"] == 1500,
              "Explicit preset selection did not apply settings")
+        assert json.loads(blank_project.read_text())["gcode_deviation"] == 0
+        applied = blank_project.read_text()
+        click(1010, 248)
+        popup = screenshot("06-preset-delete.png")
+        # egui can align the popup to either edge of the dropdown. Locate the
+        # visible icon button rather than assuming an alignment.
+        area = popup.crop((820, 265, 1180, 315))
+        mask = Image.new("L", area.size)
+        pixels = getattr(area, "get_flattened_data", area.getdata)()
+        mask.putdata([255 if rgb == (43, 58, 70) else 0 for rgb in pixels])
+        trash = mask.getbbox()
+        assert trash, "Saved preset has no delete button"
+        click(round((trash[0] + trash[2]) / 2 + 820), round((trash[1] + trash[3]) / 2 + 265))
+        wait(lambda: json.loads(preset_file.read_text()) == [], "Preset deletion did not persist")
+        assert "*" not in command("getwindowname", window), "Deleting a preset changed the project"
+        key("ctrl+s")
+        assert blank_project.read_text() == applied, "Deleting a preset changed applied cutting values"
         key("ctrl+o")
         enter_path(project)
         wait(lambda: command("getwindowname", window).startswith("job.plasmanest"), "Saved project did not reopen")
@@ -278,8 +304,8 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         focused = screenshot("08-drc-focus.png")
         assert ImageChops.difference(before_focus.crop((210, 100, 900, 830)),
                                     focused.crop((210, 100, 900, 830))).getbbox(), "DRC issue did not focus the part"
-        click(980, 530)  # contour dropdown
-        click(970, 628)  # Contour 3, the synthetic bracket's outer outline
+        click(980, 584)  # contour dropdown
+        click(970, 682)  # Contour 3, the synthetic bracket's outer outline
         outer = screenshot("08-contour-selected.png")
         canvas = outer.crop((210, 100, 905, 830))
         cyan = Image.new("L", canvas.size)
@@ -310,6 +336,33 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         key("ctrl+s")
         assert json.loads(override_project.read_text())["definitions"][0]["mirror"], "Part context action did not apply"
 
+        # Scaling handles operate on the original geometry and expose factors.
+        right, top = bounds[2] - 1 + 210, bounds[1] + 100
+        command("mousemove", "--window", window, round(right), round(top), "mousedown", 1)
+        time.sleep(0.1)
+        command("mousemove", "--window", window, round(cx + (right - cx) * 0.9), round(cy + (top - cy) * 0.9))
+        time.sleep(0.2)
+        command("mouseup", 1)
+        key("ctrl+s")
+        d = json.loads(override_project.read_text())["definitions"][0]
+        assert abs(d["scale"] - 0.9) < 0.005 and abs(d.get("scale_y", d["scale"]) - 0.9) < 0.005
+        key("ctrl+z")
+        key("ctrl+s")
+        assert json.loads(override_project.read_text())["definitions"][0]["scale"] == 1
+        command("mousemove", "--window", window, round(right), round(cy), "mousedown", 1)
+        time.sleep(0.1)
+        command("mousemove", "--window", window, round(cx + (right - cx) * 0.8), round(cy))
+        time.sleep(0.2)
+        command("mouseup", 1)
+        key("ctrl+s")
+        d = json.loads(override_project.read_text())["definitions"][0]
+        assert abs(d["scale"] - 0.8) < 0.005 and d["scale_y"] == 1, "Side handle changed the wrong axes"
+        screenshot("10-axis-scaling.png")
+        click(1000, 391)  # Reset both to 1.0×
+        key("ctrl+s")
+        d = json.loads(override_project.read_text())["definitions"][0]
+        assert d["scale"] == 1 and d.get("scale_y", 1) == 1, "Scale reset did not restore imported size"
+
         # Normal window-manager close must terminate cleanly.
         d = display.Display()
         w = d.create_resource_object("window", int(window))
@@ -320,7 +373,7 @@ with tempfile.TemporaryDirectory(prefix="plasmanest-ui-") as temporary:
         process.wait(timeout=5)
         d.close()
         assert process.returncode == 0, (ARTIFACTS / "stderr.log").read_text()
-        print("GUI smoke passed: import, save/open, linked/independent copies, rotation handle/undo, part context menu, contour highlight, DRC focus/override, blank defaults, persistent opt-in presets, panning, tooltips, nesting progress, native pickers, arc export, unsaved confirmation and close")
+        print("GUI smoke passed: import, save/open, copies, rotation/scaling handles, axis factors/reset, undo, context menu, contour highlight, DRC focus/override, blank defaults, preset save/load/delete, panning, tooltips, nesting progress, native pickers, arc export, unsaved confirmation and close")
     except Exception:
         if window and process.poll() is None:
             screenshot("failure.png")

@@ -78,12 +78,420 @@ fn project() -> Project {
     }
 }
 
+fn faceted_circle(center: P, radius: f64, count: usize) -> Contour {
+    Contour::polygon((0..count).map(|i| {
+        let angle = std::f64::consts::TAU * i as f64 / count as f64;
+        center + P::new(angle.cos(), angle.sin()) * radius
+    }))
+}
+
+#[test]
+fn spot_mark_replaces_a_tiny_hole_and_runs_before_the_cut() {
+    let mut p = project();
+    p.machine.origin = P::new(7., 9.);
+    p.spot_mark_dwell = 0.37;
+    let id = add(
+        &mut p,
+        "synthetic-spot.svg",
+        vec![
+            rect(0., 0., 40., 30.),
+            Contour::circle(P::new(25., 17.), 0.2),
+        ],
+        P::new(80., 60.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did).mirror = true;
+    p.instances[0].angle = 90.;
+    p.definition_mut(did).overrides.insert(
+        1,
+        Override {
+            spot_mark: true,
+            start: Some(P::new(5., 5.)),
+            lead_in: Some(1000.),
+            ..Default::default()
+        },
+    );
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    assert_eq!(plan.cuts.len(), 1);
+    assert_eq!(plan.spot_marks.len(), 1);
+    assert_eq!(plan.spot_marks[0].instance, id);
+    assert_eq!(plan.spot_marks[0].contour, 1);
+    assert!(plan.spot_marks[0].point.distance(P::new(78., 55.)) < 1e-9);
+    assert!((p.shape(&p.instances[0]).unsigned_area() - 1200.).abs() < 1e-9);
+    let code = cam::gcode(&p, &plan).unwrap();
+    let mark = "(Spot mark: instance 2; contour 2)\nG0 X85 Y64 (Move to spot mark)\nM3 S1000 (Torch on)\nG4 P0.37 (Spot mark dwell, seconds)\nM5 (Torch off)\n";
+    assert!(code.contains(mark), "{code}");
+    assert!(code.find(mark).unwrap() < code.find("(Cut 1:").unwrap());
+    assert_eq!(code.matches("(Pierce dwell, seconds)").count(), 1);
+
+    let path = Temp::new("plasmanest");
+    p.save(&path.0).unwrap();
+    let restored = Project::load(&path.0).unwrap();
+    assert_eq!(restored.spot_mark_dwell, 0.37);
+    assert!(restored.definition(did).is_spot_mark(1));
+    let mut value = serde_json::to_value(&restored).unwrap();
+    value.as_object_mut().unwrap().remove("spot_mark_dwell");
+    value["definitions"][0]["overrides"]["1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("spot_mark");
+    let legacy: Project = serde_json::from_value(value).unwrap();
+    assert_eq!(legacy.spot_mark_dwell, 0.25);
+    assert!(!legacy.definition(did).is_spot_mark(1));
+}
+
+#[test]
+fn mark_only_job_uses_the_perimeter_centroid_and_needs_no_cutting_parameters() {
+    let mut p = Project::default();
+    // Extra vertices along one side must not bias the centre.
+    let outline = Contour::polygon([
+        P::new(0., 0.),
+        P::new(1., 0.),
+        P::new(2., 0.),
+        P::new(4., 0.),
+        P::new(4., 3.),
+    ]);
+    add(
+        &mut p,
+        "synthetic-mark-only.svg",
+        vec![outline],
+        P::new(30., 40.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did)
+        .overrides
+        .entry(0)
+        .or_default()
+        .spot_mark = true;
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    assert!(plan.cuts.is_empty());
+    assert_eq!(plan.length, 0.);
+    assert_eq!(plan.spot_marks[0].point, P::new(30.5, 39.5));
+    let settings = plasmanest::settings::UserSettings {
+        torch_on: "M3 S{torch_power}\nM8".into(),
+        torch_off: "M9\nM5".into(),
+        ..Default::default()
+    };
+    let code = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    assert!(code.contains("G0 X30.5 Y39.5 (Move to spot mark)\nM3 S1000\nM8\nG4 P0.25 (Spot mark dwell, seconds)\nM9\nM5"));
+    assert!(
+        !code
+            .lines()
+            .any(|line| matches!(line.split_whitespace().next(), Some("G1" | "G2" | "G3")))
+    );
+    p.keepouts.push(plasmanest::model::KeepOut {
+        name: "Synthetic clamp".into(),
+        min: P::new(29., 39.),
+        max: P::new(31., 41.),
+    });
+    let blocked = cam::build(&p);
+    assert!(!blocked.valid());
+    assert!(
+        blocked
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("Spot mark overlaps keep-out"))
+    );
+}
+
+#[test]
+fn cut_simplification_bounds_every_skipped_vertex_without_accumulating_error() {
+    use geo::Validation;
+    let original = faceted_circle(P::new(30., 30.), 20., 2000);
+    let simplified = geometry::simplify_cut(&original, 0.1);
+    assert!(simplified.vertices.len() < original.vertices.len() / 10);
+    assert!(simplified.polygon_geo().is_valid());
+    assert_eq!(simplified.vertices[0].p, original.vertices[0].p);
+    assert_eq!(simplified.vertices[1].p, original.vertices[1].p);
+    assert_eq!(
+        simplified.vertices.last().unwrap().p,
+        original.vertices.last().unwrap().p
+    );
+    let retained: Vec<_> = simplified
+        .vertices
+        .iter()
+        .map(|v| original.vertices.iter().position(|p| p.p == v.p).unwrap())
+        .collect();
+    for edge in retained.windows(2) {
+        for v in &original.vertices[edge[0]..=edge[1]] {
+            assert!(
+                geometry::segment_distance(
+                    v.p,
+                    original.vertices[edge[0]].p,
+                    original.vertices[edge[1]].p
+                ) <= 0.1
+            );
+        }
+    }
+    assert_eq!(
+        geometry::simplify_cut(&original, 0.).vertices.len(),
+        original.vertices.len()
+    );
+    // Adjacent short segments are almost collinear, but the complete circle
+    // must retain enough vertices to satisfy the global deviation bound.
+    assert!(simplified.vertices.len() > 20);
+}
+
+#[test]
+fn cut_simplification_keeps_arcs_corners_and_rejects_a_collapsed_loop() {
+    use geometry::Vertex;
+    let mut vertices: Vec<_> = (0..=100)
+        .map(|i| Vertex::new(P::new(i as f64, 0.), 0.))
+        .collect();
+    vertices[100].bulge = 1.;
+    vertices.push(Vertex::new(P::new(100., 20.), 0.));
+    vertices.extend(
+        (0..100)
+            .rev()
+            .map(|i| Vertex::new(P::new(i as f64, 20.), 0.)),
+    );
+    let original = Contour {
+        vertices,
+        closed: true,
+    };
+    let simplified = geometry::simplify_cut(&original, 0.1);
+    assert!(simplified.vertices.len() < 15);
+    let arc = simplified
+        .vertices
+        .iter()
+        .position(|v| v.bulge != 0.)
+        .unwrap();
+    assert_eq!(simplified.vertices[arc].p, P::new(100., 0.));
+    assert_eq!(simplified.vertices[arc].bulge, 1.);
+    assert_eq!(simplified.vertices[arc + 1].p, P::new(100., 20.));
+    assert!(simplified.vertices.iter().any(|v| v.p == P::new(0., 20.)));
+    let loop_ = Contour::polygon([
+        P::new(5., 0.),
+        P::new(10., 0.),
+        P::new(10., 10.),
+        P::new(0., 10.),
+        P::new(0., 0.),
+        P::new(2., 0.),
+    ]);
+    assert_eq!(
+        geometry::simplify_cut(&loop_, 100.).vertices.len(),
+        loop_.vertices.len()
+    );
+}
+
+#[test]
+fn gcode_simplification_shortens_compensated_paths_but_keeps_starts_and_leads() {
+    let mut p = project();
+    p.machine.origin = P::new(17.123456, 23.987654);
+    let source_circle = faceted_circle(P::new(0., 0.), 20., 2000);
+    let manual_start = (source_circle.vertices[0].p + source_circle.vertices[1].p) * 0.5;
+    let id = add(
+        &mut p,
+        "synthetic-dense-circle.svg",
+        vec![source_circle],
+        P::new(70., 70.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did).overrides.insert(
+        0,
+        Override {
+            start: Some(manual_start),
+            ..Default::default()
+        },
+    );
+    let source = serde_json::to_value(&p.definitions).unwrap();
+    p.gcode_deviation = 0.;
+    let original = cam::build(&p);
+    assert!(original.valid(), "{:?}", original.issues);
+    let long_code = cam::gcode(&p, &original).unwrap();
+    p.gcode_deviation = 0.1;
+    let simplified = cam::build(&p);
+    assert!(simplified.valid(), "{:?}", simplified.issues);
+    assert_eq!(simplified.cuts[0].instance, id);
+    assert!(simplified.cuts[0].path.vertices.len() < original.cuts[0].path.vertices.len() / 10);
+    assert_eq!(
+        simplified.cuts[0].path.vertices[0].p,
+        original.cuts[0].path.vertices[0].p
+    );
+    assert_eq!(simplified.cuts[0].pierce, original.cuts[0].pierce);
+    assert_eq!(simplified.cuts[0].exit, original.cuts[0].exit);
+    assert_eq!(simplified.cuts[0].depth, original.cuts[0].depth);
+    assert_eq!(serde_json::to_value(&p.definitions).unwrap(), source);
+    let short_code = cam::gcode(&p, &simplified).unwrap();
+    assert!(short_code.len() < long_code.len() / 5);
+    let emitted: Vec<_> = short_code
+        .lines()
+        .filter(|line| line.starts_with("G1 X"))
+        .map(|line| {
+            let coordinate = |prefix| {
+                line.split_whitespace()
+                    .find_map(|word| {
+                        word.strip_prefix(prefix)
+                            .and_then(|n| n.parse::<f64>().ok())
+                    })
+                    .unwrap()
+            };
+            P::new(coordinate('X'), coordinate('Y'))
+        })
+        .collect();
+    for v in &original.cuts[0].path.vertices {
+        let distance = simplified.cuts[0]
+            .path
+            .vertices
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                geometry::segment_distance(
+                    v.p,
+                    a.p,
+                    simplified.cuts[0].path.vertices
+                        [(i + 1) % simplified.cuts[0].path.vertices.len()]
+                    .p,
+                )
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(distance <= 0.1);
+        let encoded_distance = emitted
+            .windows(2)
+            .map(|edge| geometry::segment_distance(v.p + p.machine.origin, edge[0], edge[1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(encoded_distance <= 0.1);
+    }
+}
+
+#[test]
+fn gcode_simplification_retains_dense_paths_when_a_shortcut_would_hit_another_part() {
+    let mut points = vec![P::new(0., 0.), P::new(100., 0.)];
+    points.extend((1..=200).map(|i| {
+        let y = i as f64 * 0.25;
+        P::new(100. - 0.08 * (-((y - 25.) / 2.).powi(2)).exp(), y)
+    }));
+    points.push(P::new(0., 50.));
+    let mut p = project();
+    p.margin = 0.;
+    p.material.kerf = Some(0.);
+    p.lead_in = Some(0.);
+    let id = add(
+        &mut p,
+        "synthetic-indented-edge.svg",
+        vec![Contour::polygon(points)],
+        P::new(120., 80.),
+    );
+    let did = p.instances[0].definition;
+    p.definition_mut(did).overrides.insert(
+        0,
+        Override {
+            start: Some(P::new(50., 0.)),
+            ..Default::default()
+        },
+    );
+    add(
+        &mut p,
+        "synthetic-neighbour.svg",
+        vec![rect(0., 0., 0.06, 0.4)],
+        P::new(169.99, 80.),
+    );
+    p.gcode_deviation = 0.;
+    let original = cam::build(&p);
+    assert!(original.valid(), "{:?}", original.issues);
+    let path = &original
+        .cuts
+        .iter()
+        .find(|cut| cut.instance == id)
+        .unwrap()
+        .path;
+    assert!(geometry::simplify_cut(path, 0.1).vertices.len() < path.vertices.len() / 10);
+    p.gcode_deviation = 0.1;
+    let simplified = cam::build(&p);
+    assert!(simplified.valid(), "{:?}", simplified.issues);
+    assert_eq!(
+        simplified
+            .cuts
+            .iter()
+            .find(|cut| cut.instance == id)
+            .unwrap()
+            .path
+            .vertices
+            .len(),
+        path.vertices.len()
+    );
+}
+
+#[test]
+fn gcode_deviation_is_project_specific_and_old_projects_get_the_default() {
+    let mut p = project();
+    assert_eq!(p.gcode_deviation, 0.1);
+    let mut old = serde_json::to_value(&p).unwrap();
+    old.as_object_mut().unwrap().remove("gcode_deviation");
+    assert_eq!(
+        serde_json::from_value::<Project>(old)
+            .unwrap()
+            .gcode_deviation,
+        0.1
+    );
+    p.gcode_deviation = 0.;
+    let file = Temp::new("plasmanest");
+    p.save(&file.0).unwrap();
+    assert_eq!(Project::load(&file.0).unwrap().gcode_deviation, 0.);
+    p.gcode_deviation = -0.1;
+    assert!(p.validate().is_err());
+}
+
+#[test]
+fn gcode_simplification_preserves_part_inside_part_cut_order() {
+    let mut p = project();
+    p.material.kerf = Some(0.5);
+    p.lead_in = Some(0.);
+    let host = add(
+        &mut p,
+        "synthetic-faceted-host.svg",
+        vec![
+            faceted_circle(P::default(), 40., 1000),
+            faceted_circle(P::default(), 20., 1000),
+        ],
+        P::new(100., 100.),
+    );
+    let child = add(
+        &mut p,
+        "synthetic-faceted-child.svg",
+        vec![faceted_circle(P::default(), 5., 1000)],
+        P::new(100., 100.),
+    );
+    p.gcode_deviation = 0.;
+    let original = cam::build(&p);
+    assert!(original.valid(), "{:?}", original.issues);
+    p.gcode_deviation = 0.1;
+    let simplified = cam::build(&p);
+    assert!(simplified.valid(), "{:?}", simplified.issues);
+    assert_eq!(
+        simplified
+            .cuts
+            .iter()
+            .map(|c| (c.instance, c.contour, c.depth))
+            .collect::<Vec<_>>(),
+        original
+            .cuts
+            .iter()
+            .map(|c| (c.instance, c.contour, c.depth))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(simplified.cuts[0].instance, child);
+    assert_eq!(simplified.cuts[1].instance, host);
+    assert_eq!(
+        simplified.cuts.iter().map(|c| c.depth).collect::<Vec<_>>(),
+        vec![2, 1, 0]
+    );
+    for (a, b) in original.cuts.iter().zip(&simplified.cuts) {
+        assert!(b.path.vertices.len() * 5 < a.path.vertices.len());
+    }
+}
+
 #[test]
 fn empty_cutting_parameters_are_saved_but_never_used_for_export() {
     let mut p = Project::default();
     assert!(p.material.name.is_empty());
     assert!(p.library.is_empty());
-    assert_eq!(p.missing_cutting_parameters().len(), 5);
+    assert_eq!(
+        p.missing_cutting_parameters(),
+        ["kerf", "feed rate", "pierce delay"]
+    );
     add(
         &mut p,
         "synthetic-blank.svg",
@@ -93,6 +501,7 @@ fn empty_cutting_parameters_are_saved_but_never_used_for_export() {
     let file = Temp::new("plasmanest");
     p.save(&file.0).unwrap();
     let loaded = Project::load(&file.0).unwrap();
+    assert_eq!((loaded.lead_in, loaded.lead_out), (Some(5.), Some(1.)));
     assert_eq!(
         loaded.missing_cutting_parameters(),
         p.missing_cutting_parameters()
@@ -118,12 +527,12 @@ fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
     let reloaded = Store::load(file.0.clone()).unwrap();
     assert_eq!(reloaded.presets.len(), 1);
     let mut fresh = Project::default();
-    assert_eq!(fresh.missing_cutting_parameters().len(), 5);
+    assert_eq!(fresh.missing_cutting_parameters().len(), 3);
     reloaded.presets[0].apply(&mut fresh);
     fresh.require_cutting_parameters().unwrap();
     assert_eq!(fresh.material.feed, Some(1700.));
     assert_eq!(fresh.material.pierce_delay, Some(0.));
-    assert_eq!(fresh.lead_in, Some(0.));
+    assert_eq!((fresh.lead_in, fresh.lead_out), (Some(0.), Some(0.)));
     assert_eq!(fresh.width, 400.);
     assert!(fresh.instances.is_empty());
     let old_project_numbers = serde_json::to_vec(&configured).unwrap();
@@ -132,6 +541,135 @@ fn saved_presets_persist_without_selecting_themselves_in_new_projects() {
     assert_eq!(roundtrip.lead_in, Some(0.));
     assert!(store.save(&Project::default()).is_err());
     assert_eq!(store.presets.len(), 1);
+}
+
+#[test]
+fn deleting_presets_persists_and_leaves_applied_project_settings_intact() {
+    use plasmanest::presets::Store;
+    let file = Temp::new("presets.json");
+    let mut store = Store::load(file.0.clone()).unwrap();
+    let mut configured = project();
+    store.save(&configured).unwrap();
+    configured.material.name = "Another synthetic preset".into();
+    store.save(&configured).unwrap();
+    let mut current = Project::default();
+    store.presets[0].apply(&mut current);
+    let before = serde_json::to_value(&current).unwrap();
+    store.delete(0).unwrap();
+    let reloaded = Store::load(file.0.clone()).unwrap();
+    assert_eq!(reloaded.presets.len(), 1);
+    assert_eq!(
+        reloaded.presets[0].material.name,
+        "Another synthetic preset"
+    );
+    assert_eq!(serde_json::to_value(&current).unwrap(), before);
+    store.delete(0).unwrap();
+    assert!(Store::load(file.0.clone()).unwrap().presets.is_empty());
+    assert!(store.delete(0).is_err());
+}
+
+#[test]
+fn independent_axis_scaling_handles_arcs_and_restores_original_geometry() {
+    let mut p = project();
+    p.lead_in = Some(0.);
+    p.material.kerf = Some(0.);
+    let id = add(
+        &mut p,
+        "synthetic-scale-circle.svg",
+        vec![Contour::circle(P::new(30., 20.), 20.)],
+        P::new(100., 100.),
+    );
+    let did = p.instances[0].definition;
+    let source = serde_json::to_value(&p.definition(did).contours).unwrap();
+    p.definition_mut(did).set_scales(P::new(2., 0.5));
+    p.definition_mut(did).rotation = 31.;
+    p.definition_mut(did).mirror = true;
+    p.definition_mut(did).overrides.insert(
+        0,
+        Override {
+            start: Some(P::new(50., 20.)),
+            ..Default::default()
+        },
+    );
+    let transformed = p.contours(&p.instances[0]);
+    assert!(transformed[0].vertices.iter().all(|v| v.bulge == 0.));
+    assert!((p.shape(&p.instances[0]).unsigned_area() - std::f64::consts::PI * 400.).abs() < 1.);
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    assert!(
+        plan.cuts[0].path.vertices[0]
+            .p
+            .distance(P::new(100., 100.) + P::new(-40., 0.).rotate(31_f64.to_radians()))
+            < geometry::CURVE_TOL
+    );
+    let code = cam::gcode(&p, &plan).unwrap();
+    assert!(!code.contains("G2 X") && !code.contains("G3 X"));
+    let independent = p.copy(id, false);
+    p.instances
+        .iter_mut()
+        .find(|i| i.id == independent)
+        .unwrap()
+        .enabled = false;
+    p.definition_mut(did).set_scales(P::new(1., 1.));
+    assert_eq!(
+        serde_json::to_value(&p.definition(did).contours).unwrap(),
+        source
+    );
+    assert!(
+        p.contours(&p.instances[0])[0]
+            .vertices
+            .iter()
+            .all(|v| v.bulge.abs() == 1.)
+    );
+    let restored = cam::build(&p);
+    assert!(
+        restored.cuts[0].path.vertices[0]
+            .p
+            .distance(P::new(100., 100.) + P::new(-20., 0.).rotate(31_f64.to_radians()))
+            < geometry::CURVE_TOL
+    );
+    let code = cam::gcode(&p, &restored).unwrap();
+    assert!(code.contains("G2 X") || code.contains("G3 X"));
+    let independent = p.instances.iter().find(|i| i.id == independent).unwrap();
+    assert_eq!(
+        p.definition(independent.definition).scales(),
+        P::new(2., 0.5)
+    );
+    let file = Temp::new("plasmanest");
+    p.save(&file.0).unwrap();
+    let loaded = Project::load(&file.0).unwrap();
+    assert_eq!(
+        loaded.definition(independent.definition).scales(),
+        P::new(2., 0.5)
+    );
+}
+
+#[test]
+fn legacy_uniform_scale_and_independent_scales_survive_reload() {
+    let file = Temp::write(
+        "svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="40" height="20"/></svg>"#,
+    );
+    let mut p = project();
+    p.add_import(&file.0, import::load(&file.0, None, None).unwrap());
+    let did = p.instances[0].definition;
+    p.definition_mut(did).scale = 2.5;
+    let legacy = serde_json::to_value(&p).unwrap();
+    assert!(legacy["definitions"][0].get("scale_y").is_none());
+    let mut loaded: Project = serde_json::from_value(legacy).unwrap();
+    assert_eq!(loaded.definition(did).scales(), P::new(2.5, 2.5));
+    loaded.definition_mut(did).set_scales(P::new(1.5, 0.75));
+    let pivot = loaded.definition(did).pivot;
+    std::fs::write(
+        &file.0,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="50" height="30"/></svg>"#,
+    )
+    .unwrap();
+    loaded.reload(did).unwrap();
+    assert_eq!(loaded.definition(did).scales(), P::new(1.5, 0.75));
+    assert_eq!(loaded.definition(did).pivot, pivot);
+    loaded.definition_mut(did).scale_y = Some(0.);
+    assert!(loaded.validate().is_err());
 }
 
 #[test]
@@ -171,6 +709,7 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
     let settings = UserSettings {
         torch_on: "M62 P1\nM67 E0 Q{torch_power}\n".into(),
         torch_off: "M63 P1\nM68 E0 Q0\n".into(),
+        between_contours: "G4 P1".into(),
     };
     settings.save(&file.0).unwrap();
     let saved = UserSettings::load(&file.0).unwrap();
@@ -193,6 +732,7 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
     assert!(code.contains("M62 P1\nM67 E0 Q42.5\nG4 P0.5"));
     assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
     assert!(code.ends_with(&format!("{off}\n{off}M2 (End of job)\n")));
+    assert!(!code.lines().any(|line| line == "G4 P1"));
     assert!(
         !code
             .lines()
@@ -206,6 +746,58 @@ fn global_torch_commands_round_trip_and_replace_all_torch_control() {
     let code = cam::gcode_with_settings(&p, &plan, false, &partial).unwrap();
     assert!(code.contains("M3 S42.5 (Torch on)\nG4 P0.5"));
     assert_eq!(code.matches(off).count(), plan.cuts.len() + 2);
+}
+
+#[test]
+fn between_contour_gcode_runs_only_between_exported_ignitions() {
+    use plasmanest::settings::UserSettings;
+
+    let legacy = Temp::write("json", r#"{"torch_on":"M3","torch_off":"M5"}"#);
+    let mut settings = UserSettings::load(&legacy.0).unwrap();
+    assert!(settings.between_contours.is_empty());
+    settings.between_contours = "G4 P1\n(Between operations)\r\n".into();
+
+    let mut p = project();
+    add(
+        &mut p,
+        "synthetic-between-contours.svg",
+        vec![
+            rect(0., 0., 50., 40.),
+            rect(10., 10., 12., 12.),
+            Contour::circle(P::new(30., 15.), 1.),
+            Contour::circle(P::new(30., 25.), 1.),
+        ],
+        P::new(70., 70.),
+    );
+    let did = p.instances[0].definition;
+    for ci in [2, 3] {
+        p.definition_mut(did)
+            .overrides
+            .entry(ci)
+            .or_default()
+            .spot_mark = true;
+    }
+    let plan = cam::build(&p);
+    assert!(plan.valid(), "{:?}", plan.issues);
+    let code = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    let snippet = "G4 P1\n(Between operations)\n";
+    let blocks: Vec<_> = code.split(snippet).collect();
+    assert_eq!(blocks.len(), 4);
+    for (block, kind) in blocks
+        .iter()
+        .zip(["(Spot mark:", "(Spot mark:", "(Cut 1:", "(Cut 2:"])
+    {
+        assert!(block.contains(kind));
+        assert_eq!(block.lines().filter(|line| *line == "M3").count(), 1);
+    }
+    for block in &blocks[..3] {
+        assert!(block.ends_with("M5\n"));
+    }
+    assert!(blocks[3].ends_with("M5\n\nM5\nM2 (End of job)\n"));
+
+    settings.between_contours = " \n\r\n".into();
+    let blank = cam::gcode_with_settings(&p, &plan, false, &settings).unwrap();
+    assert_eq!(blank, code.replace(snippet, ""));
 }
 
 #[test]

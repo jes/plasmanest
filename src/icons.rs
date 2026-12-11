@@ -105,14 +105,50 @@ pub fn paint(p: &egui::Painter, icon: Icon, origin: Pos2, size: f32, color: Colo
             path(&[(5., 1.), (5., 6.), (11., 6.), (11., 1.)]);
             path(&[(5., 15.), (5., 10.), (12., 10.), (12., 15.)]);
         }
-        Icon::Rotate | Icon::Reload | Icon::Undo | Icon::Redo => {
-            let mut points = Vec::new();
-            for i in 0..22 {
-                let t = -1.2 + i as f32 / 21. * 4.8;
-                points.push(pt(8. + 6. * t.cos(), 8. + 6. * t.sin()));
-            }
+        Icon::Undo | Icon::Redo => {
+            let point = |x, y| {
+                pt(
+                    if matches!(icon, Icon::Redo) {
+                        16. - x
+                    } else {
+                        x
+                    },
+                    y,
+                )
+            };
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    point(7., 14.),
+                    point(16., 14.),
+                    point(16., 5.),
+                    point(8., 5.),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+            p.line_segment([point(8., 5.), point(2., 5.)], stroke);
+            p.add(egui::Shape::line(
+                vec![point(5., 2.), point(2., 5.), point(5., 8.)],
+                stroke,
+            ));
+        }
+        Icon::Rotate | Icon::Reload => {
+            let end = std::f32::consts::TAU - 0.4;
+            let points = (0..=40)
+                .map(|i| {
+                    let t = 0.75 + i as f32 / 40. * (end - 0.75);
+                    pt(8. + 6. * t.cos(), 8. + 6. * t.sin())
+                })
+                .collect();
             p.add(egui::Shape::line(points, stroke));
-            path(&[(2., 2.), (2., 7.), (7., 5.)]);
+            let tip = Vec2::new(8. + 6. * end.cos(), 8. + 6. * end.sin());
+            let tangent = Vec2::new(-end.sin(), end.cos());
+            let normal = Vec2::new(-tangent.y, tangent.x);
+            let base = tip - tangent * 3.5;
+            let left = base + normal * 2.;
+            let right = base - normal * 2.;
+            path(&[(left.x, left.y), (tip.x, tip.y), (right.x, right.y)]);
         }
         Icon::Scale => {
             line((2., 14.), (14., 2.));

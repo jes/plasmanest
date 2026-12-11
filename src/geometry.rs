@@ -135,6 +135,29 @@ impl Contour {
     pub fn area(&self) -> f64 {
         self.polygon_geo().signed_area()
     }
+    /// Length-weighted centroid of the nominal perimeter, including circular arcs.
+    pub fn perimeter_centroid(&self) -> Option<P> {
+        let origin = self.vertices.first()?.p;
+        let mut length = 0.;
+        let mut moment = P::default();
+        let edges = self.vertices.len() - usize::from(!self.closed);
+        for (i, v) in self.vertices.iter().take(edges).enumerate() {
+            let next = self.vertices[(i + 1) % self.vertices.len()].p;
+            let a = v.p - origin;
+            let b = next - origin;
+            let (len, centroid) = if let Some((center, r, sweep)) = arc(a, b, v.bulge) {
+                let half = sweep * 0.5;
+                let mean_radius = (a - center).rotate(half) * (half.sin() / half);
+                (r * sweep.abs(), center + mean_radius)
+            } else {
+                (a.distance(b), (a + b) * 0.5)
+            };
+            length += len;
+            moment = moment + centroid * len;
+        }
+        let centroid = origin + moment * length.recip();
+        (length > EPS && centroid.finite()).then_some(centroid)
+    }
     pub fn reversed(&self) -> Self {
         let n = self.vertices.len();
         let vertices = (0..n)
@@ -169,6 +192,36 @@ impl Contour {
     }
     pub fn translated(&self, delta: P) -> Self {
         self.transformed(P::default(), delta, 1.0, false, 0.0)
+    }
+    pub fn transformed_xy(
+        &self,
+        pivot: P,
+        position: P,
+        scale: P,
+        mirror: bool,
+        angle: f64,
+    ) -> Self {
+        if scale.x == scale.y {
+            return self.transformed(pivot, position, scale.x, mirror, angle);
+        }
+        // A nonuniformly scaled circle is an ellipse, not a circular arc.
+        // Sample the original at a tolerance bounded in final millimetres;
+        // keep source arcs untouched so resetting to uniform scale restores them.
+        let points = self.samples(CURVE_TOL / scale.x.max(scale.y));
+        Self {
+            vertices: points
+                .into_iter()
+                .map(|p| {
+                    let delta = p - pivot;
+                    let x = delta.x * scale.x * if mirror { -1. } else { 1. };
+                    Vertex::new(
+                        P::new(x, delta.y * scale.y).rotate(angle.to_radians()) + position,
+                        0.,
+                    )
+                })
+                .collect(),
+            closed: self.closed,
+        }
     }
     pub fn nearest_vertex(&self, p: P) -> usize {
         self.vertices
@@ -260,6 +313,92 @@ pub fn segment_distance(p: P, a: P, b: P) -> f64 {
     let d = b - a;
     let t = ((p.x - a.x) * d.x + (p.y - a.y) * d.y) / (d.x * d.x + d.y * d.y).max(EPS * EPS);
     p.distance(a + d * t.clamp(0.0, 1.0))
+}
+
+/// Simplify straight runs with a non-accumulating distance bound. Keep the
+/// start, its incident segments and all analytic arcs exactly as supplied.
+pub fn simplify_cut(c: &Contour, tolerance: f64) -> Contour {
+    use geo::{Area, Validation};
+    let n = c.vertices.len();
+    if tolerance <= 0. || !tolerance.is_finite() || n < 4 {
+        return c.clone();
+    }
+    let mut keep = vec![false; n];
+    for i in [0, 1, n - 1] {
+        keep[i] = true;
+    }
+    for (i, v) in c.vertices.iter().enumerate() {
+        if v.bulge != 0. && (c.closed || i + 1 < n) {
+            // Also pin adjacent line endpoints, so no new chord is incident
+            // on an arc and the arc's tangents remain unchanged.
+            for offset in [-1_isize, 0, 1, 2] {
+                let j = i as isize + offset;
+                if c.closed {
+                    keep[j.rem_euclid(n as isize) as usize] = true;
+                } else if (0..n as isize).contains(&j) {
+                    keep[j as usize] = true;
+                }
+            }
+        }
+    }
+    let anchors: Vec<_> = (0..n).filter(|&i| keep[i]).collect();
+    let mut stack: Vec<_> = anchors.windows(2).map(|w| (w[0], w[1])).collect();
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (farthest, distance) = (a + 1..b)
+            .map(|i| {
+                (
+                    i,
+                    segment_distance(c.vertices[i].p, c.vertices[a].p, c.vertices[b].p),
+                )
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        if distance > tolerance {
+            keep[farthest] = true;
+            stack.extend([(a, farthest), (farthest, b)]);
+        }
+    }
+    let indices: Vec<_> = (0..n).filter(|&i| keep[i]).collect();
+    if indices.len() == n {
+        return c.clone();
+    }
+    let result = Contour {
+        vertices: indices.iter().map(|&i| c.vertices[i]).collect(),
+        closed: c.closed,
+    };
+    if c.closed {
+        let original = c.polygon_geo();
+        let polygon = result.polygon_geo();
+        if !polygon.is_valid()
+            || polygon.unsigned_area() < EPS
+            || polygon.signed_area().signum() != original.signed_area().signum()
+        {
+            return c.clone();
+        }
+    }
+    // Polygon validation samples arcs. Check new chords against the original
+    // analytic arcs too, to catch intersections smaller than that sampling error.
+    for edge in indices.windows(2).filter(|w| w[1] > w[0] + 1) {
+        let a = c.vertices[edge[0]].p;
+        let b = c.vertices[edge[1]].p;
+        for (i, vertex) in c.vertices.iter().enumerate().filter(|(_, v)| v.bulge != 0.) {
+            if !c.closed && i + 1 == n {
+                continue;
+            }
+            let end = c.vertices[(i + 1) % n].p;
+            let arc = Contour {
+                vertices: vec![*vertex, Vertex::new(end, -vertex.bulge)],
+                closed: true,
+            };
+            if lead_distance(a, b, &arc) <= EPS {
+                return c.clone();
+            }
+        }
+    }
+    result
 }
 pub fn arc_length(a: P, b: P, bulge: f64) -> f64 {
     arc(a, b, bulge).map_or(a.distance(b), |(_, r, d)| r * d.abs())

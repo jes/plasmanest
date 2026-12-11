@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct UserSettings {
     pub torch_on: String,
     pub torch_off: String,
+    pub between_contours: String,
 }
 
 impl UserSettings {

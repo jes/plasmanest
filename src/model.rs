@@ -19,6 +19,8 @@ pub struct Override {
     pub start: Option<P>,
     pub lead_in: Option<f64>,
     pub lead_out: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spot_mark: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Definition {
@@ -30,11 +32,42 @@ pub struct Definition {
     pub projection: Option<usize>,
     pub unit_scale: f64,
     pub scale: f64,
+    // Older projects have one uniform scale. An absent Y scale follows X.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_y: Option<f64>,
     pub mirror: bool,
     pub rotation: f64,
     pub overrides: BTreeMap<usize, Override>,
     pub needs_review: bool,
     pub import_notes: Vec<String>,
+}
+impl Definition {
+    pub fn is_spot_mark(&self, contour: usize) -> bool {
+        self.overrides.get(&contour).is_some_and(|o| o.spot_mark)
+    }
+    pub fn placement_shape(&self, contours: &[Contour]) -> geo::MultiPolygon {
+        let mark_count = (0..contours.len())
+            .filter(|&ci| self.is_spot_mark(ci))
+            .count();
+        // Keep a footprint for placing mark-only imports in the nester.
+        if mark_count == 0 || mark_count == contours.len() {
+            return geometry::material(contours);
+        }
+        let cuts: Vec<_> = contours
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| !self.is_spot_mark(*ci))
+            .map(|(_, c)| c.clone())
+            .collect();
+        geometry::material(&cuts)
+    }
+    pub fn scales(&self) -> P {
+        P::new(self.scale, self.scale_y.unwrap_or(self.scale))
+    }
+    pub fn set_scales(&mut self, scales: P) {
+        self.scale = scales.x;
+        self.scale_y = (scales.y != scales.x).then_some(scales.y);
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instance {
@@ -70,6 +103,10 @@ pub struct Project {
     pub width: f64,
     pub height: f64,
     pub margin: f64,
+    #[serde(default = "default_gcode_deviation")]
+    pub gcode_deviation: f64,
+    #[serde(default = "default_spot_mark_dwell")]
+    pub spot_mark_dwell: f64,
     #[serde(default)]
     pub lead_in: Option<f64>,
     #[serde(default)]
@@ -90,8 +127,10 @@ impl Default for Project {
             width: 400.0,
             height: 300.0,
             margin: 5.0,
-            lead_in: None,
-            lead_out: None,
+            gcode_deviation: default_gcode_deviation(),
+            spot_mark_dwell: default_spot_mark_dwell(),
+            lead_in: Some(5.0),
+            lead_out: Some(1.0),
             material: Material::default(),
             library: vec![],
             machine: Machine::default(),
@@ -101,6 +140,12 @@ impl Default for Project {
             next_id: 1,
         }
     }
+}
+fn default_gcode_deviation() -> f64 {
+    0.1
+}
+fn default_spot_mark_dwell() -> f64 {
+    0.25
 }
 impl Project {
     /// One job-wide number per contour, including invalid/disabled outlines.
@@ -135,11 +180,20 @@ impl Project {
         let d = self.definition(i.definition);
         d.contours
             .iter()
-            .map(|c| c.transformed(d.pivot, i.position, d.scale, d.mirror, d.rotation + i.angle))
+            .map(|c| {
+                c.transformed_xy(
+                    d.pivot,
+                    i.position,
+                    d.scales(),
+                    d.mirror,
+                    d.rotation + i.angle,
+                )
+            })
             .collect()
     }
     pub fn shape(&self, i: &Instance) -> geo::MultiPolygon {
-        geometry::material(&self.contours(i))
+        self.definition(i.definition)
+            .placement_shape(&self.contours(i))
     }
     pub fn add_import(&mut self, path: &Path, data: crate::import::Imported) -> u64 {
         let id = self.id();
@@ -159,6 +213,7 @@ impl Project {
             projection: data.projection,
             unit_scale: data.unit_scale,
             scale: 1.0,
+            scale_y: None,
             mirror: false,
             rotation: 0.0,
             overrides: BTreeMap::new(),
@@ -265,6 +320,14 @@ impl Project {
             );
         }
         ensure!(
+            self.gcode_deviation.is_finite() && self.gcode_deviation >= 0.,
+            "G-code deviation must be finite and nonnegative"
+        );
+        ensure!(
+            self.spot_mark_dwell.is_finite() && self.spot_mark_dwell >= 0.,
+            "Spot mark dwell must be finite and nonnegative"
+        );
+        ensure!(
             self.material
                 .feed
                 .is_none_or(|feed| feed.is_finite() && feed > 0.0),
@@ -283,6 +346,8 @@ impl Project {
                 d.pivot.finite()
                     && d.scale.is_finite()
                     && d.scale > 0.0
+                    && d.scale_y
+                        .is_none_or(|scale| scale.is_finite() && scale > 0.)
                     && d.rotation.is_finite()
                     && d.unit_scale.is_finite()
                     && d.unit_scale > 0.0,
@@ -332,6 +397,15 @@ impl Project {
         Ok(())
     }
     pub fn missing_cutting_parameters(&self) -> Vec<&'static str> {
+        let mut enabled = self.instances.iter().filter(|i| i.enabled).peekable();
+        if enabled.peek().is_some()
+            && enabled.all(|i| {
+                let d = self.definition(i.definition);
+                !d.contours.is_empty() && (0..d.contours.len()).all(|ci| d.is_spot_mark(ci))
+            })
+        {
+            return vec![];
+        }
         [
             ("kerf", self.material.kerf),
             ("feed rate", self.material.feed),

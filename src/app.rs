@@ -5,7 +5,7 @@ use plasmanest::{
     cam::{self, Plan},
     geometry::{self, P},
     import,
-    model::{KeepOut, Project},
+    model::{Definition, KeepOut, Project},
     nesting, presets,
     settings::UserSettings,
 };
@@ -26,6 +26,9 @@ const TEAL: C = C::from_rgb(77, 201, 180);
 const GOLD: C = C::from_rgb(246, 191, 92);
 const RED: C = C::from_rgb(242, 119, 119);
 const CONTOUR: C = C::from_rgb(108, 223, 255);
+const CONTOUR_HOVER: C = C::from_rgb(212, 245, 156);
+const PART_HOVER: C = C::from_rgb(79, 113, 67);
+const TOOLPATH: C = C::from_rgb(255, 139, 229);
 
 #[derive(Clone)]
 enum Pending {
@@ -89,6 +92,32 @@ struct RotationHandle {
     anchor: Pos2,
     knob: Pos2,
 }
+#[derive(Clone, Copy)]
+enum ScaleAxis {
+    X,
+    Y,
+    Both,
+}
+struct ScaleHandle {
+    position: Pos2,
+    axis: ScaleAxis,
+    cursor: egui::CursorIcon,
+}
+struct ScaleDrag {
+    definition: u64,
+    position: P,
+    angle: f64,
+    start: P,
+    axis: ScaleAxis,
+    cursor: egui::CursorIcon,
+    before: Project,
+}
+struct PartFrame {
+    position: P,
+    angle: f64,
+    min: P,
+    max: P,
+}
 
 struct SettingsDraft {
     values: UserSettings,
@@ -130,6 +159,7 @@ pub struct App {
     visuals_dirty: bool,
     drag: Option<Drag>,
     rotate_drag: Option<RotateDrag>,
+    scale_drag: Option<ScaleDrag>,
     pan_start: Option<P>,
     show_paths: bool,
     show_travel: bool,
@@ -193,6 +223,7 @@ impl App {
             visuals_dirty: true,
             drag: None,
             rotate_drag: None,
+            scale_drag: None,
             pan_start: None,
             show_paths: true,
             show_travel: false,
@@ -246,6 +277,7 @@ impl App {
         self.visuals_dirty = true;
         self.fit = Some(ViewFit::All);
         self.rotate_drag = None;
+        self.scale_drag = None;
         self.pick_start = false;
         self.mark_keepout = false;
     }
@@ -625,6 +657,10 @@ impl App {
                 self.project = drag.before;
                 self.visuals_dirty = true;
             }
+            if let Some(drag) = self.scale_drag.take() {
+                self.project = drag.before;
+                self.visuals_dirty = true;
+            }
             self.mark_keepout = false;
             self.pick_start = false;
             self.selected = None;
@@ -635,6 +671,7 @@ impl App {
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Delete))
                 && self.rotate_drag.is_none()
+                && self.scale_drag.is_none()
                 && let Some(id) = self.selected.take()
             {
                 let before = self.project.clone();
@@ -644,6 +681,11 @@ impl App {
         }
     }
     fn undo_action(&mut self, redo: bool) {
+        if let Some(drag) = self.scale_drag.take() {
+            self.project = drag.before;
+            self.visuals_dirty = true;
+            return;
+        }
         if let Some(drag) = self.rotate_drag.take() {
             self.project = drag.before;
             self.visuals_dirty = true;
@@ -906,7 +948,11 @@ impl App {
                 ("DRC pending".to_string(), MUTED)
             } else if let Some(plan) = &self.plan {
                 if plan.valid() {
-                    (format!("DRC clear · {} cuts", plan.cuts.len()), TEAL)
+                    let mut label = format!("DRC clear · {} cuts", plan.cuts.len());
+                    if !plan.spot_marks.is_empty() {
+                        label.push_str(&format!(" · {} spot marks", plan.spot_marks.len()));
+                    }
+                    (label, TEAL)
                 } else {
                     (format!("{} DRC issues", plan.issues.len()), RED)
                 }
@@ -1124,7 +1170,7 @@ impl App {
             ui.separator();
             ui.strong("Shape / linked group");
             let d = self.project.definition_mut(did);
-            changed |= field(ui, "Scale", &mut d.scale, "×", 0.01, 0.0001..=10000.0);
+            changed |= scale_fields(ui, d);
             changed |= field(
                 ui,
                 "Rotation",
@@ -1193,48 +1239,57 @@ impl App {
             let cout = self.project.lead_out.unwrap_or(0.);
             let d = self.project.definition_mut(did);
             let ci = self.contour;
-            let mut custom = d
-                .overrides
-                .get(&ci)
-                .is_some_and(|o| o.lead_in.is_some() || o.lead_out.is_some());
-            if ui.checkbox(&mut custom, "Override lead lengths").changed() {
-                let o = d.overrides.entry(ci).or_default();
-                o.lead_in = custom.then_some(cin);
-                o.lead_out = custom.then_some(cout);
+            let mut spot_mark = d.is_spot_mark(ci);
+            if ui.checkbox(&mut spot_mark, "Spot mark").changed() {
+                d.overrides.entry(ci).or_default().spot_mark = spot_mark;
                 changed = true;
             }
-            if custom {
-                let o = d.overrides.entry(ci).or_default();
-                changed |= field(
-                    ui,
-                    "Lead in",
-                    o.lead_in.get_or_insert(cin),
-                    " mm",
-                    0.1,
-                    0.0..=1000.0,
-                );
-                changed |= field(
-                    ui,
-                    "Lead out",
-                    o.lead_out.get_or_insert(cout),
-                    " mm",
-                    0.1,
-                    0.0..=1000.0,
-                );
-            }
-            let manual = d.overrides.get(&ci).is_some_and(|o| o.start.is_some());
-            ui.small(if manual {
-                "Manual start point"
+            if spot_mark {
+                self.pick_start = false;
             } else {
-                "Automatic start point"
-            });
-            if ui.button("Pick start on canvas").clicked() {
-                self.pick_start = true;
-                self.mark_keepout = false;
-            }
-            if manual && ui.button("Use automatic start").clicked() {
-                d.overrides.entry(ci).or_default().start = None;
-                changed = true;
+                let mut custom = d
+                    .overrides
+                    .get(&ci)
+                    .is_some_and(|o| o.lead_in.is_some() || o.lead_out.is_some());
+                if ui.checkbox(&mut custom, "Override lead lengths").changed() {
+                    let o = d.overrides.entry(ci).or_default();
+                    o.lead_in = custom.then_some(cin);
+                    o.lead_out = custom.then_some(cout);
+                    changed = true;
+                }
+                if custom {
+                    let o = d.overrides.entry(ci).or_default();
+                    changed |= field(
+                        ui,
+                        "Lead in",
+                        o.lead_in.get_or_insert(cin),
+                        " mm",
+                        0.1,
+                        0.0..=1000.0,
+                    );
+                    changed |= field(
+                        ui,
+                        "Lead out",
+                        o.lead_out.get_or_insert(cout),
+                        " mm",
+                        0.1,
+                        0.0..=1000.0,
+                    );
+                }
+                let manual = d.overrides.get(&ci).is_some_and(|o| o.start.is_some());
+                ui.small(if manual {
+                    "Manual start point"
+                } else {
+                    "Automatic start point"
+                });
+                if ui.button("Pick start on canvas").clicked() {
+                    self.pick_start = true;
+                    self.mark_keepout = false;
+                }
+                if manual && ui.button("Use automatic start").clicked() {
+                    d.overrides.entry(ci).or_default().start = None;
+                    changed = true;
+                }
             }
             if d.needs_review {
                 ui.colored_label(GOLD, "Reload changed contours. Overrides need review.");
@@ -1291,6 +1346,7 @@ impl App {
             ui.add_space(10.);
             ui.strong("Material and cutting");
             let mut preset = None;
+            let mut delete_preset = None;
             egui::ComboBox::from_id_salt("material")
                 .selected_text("Load saved preset…")
                 .show_ui(ui, |ui| {
@@ -1298,12 +1354,26 @@ impl App {
                         ui.label("No saved presets yet");
                     }
                     for (j, preset_) in self.presets.presets.iter().enumerate() {
-                        if ui.selectable_label(false, &preset_.material.name).clicked() {
-                            preset = Some(j);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(false, &preset_.material.name).clicked() {
+                                preset = Some(j);
+                            }
+                            if icons::button(ui, Icon::Trash, "", "Delete this saved preset", true)
+                                .clicked()
+                            {
+                                delete_preset = Some(j);
+                            }
+                        });
                     }
                 });
-            if let Some(j) = preset {
+            if let Some(j) = delete_preset {
+                match self.presets.delete(j) {
+                    Ok(()) => {
+                        self.message = "Preset deleted; project cutting settings retained".into()
+                    }
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            } else if let Some(j) = preset {
                 self.presets.presets[j].apply(&mut self.project);
                 changed = true;
             }
@@ -1356,6 +1426,19 @@ impl App {
                 &mut self.project.lead_out,
                 " mm",
                 0.0..=1000.0,
+            );
+            ui.collapsing("G-code options", |ui| {
+                changed |= field(ui, "Max deviation", &mut self.project.gcode_deviation,
+                    " mm", 0.01, 0.0..=10.);
+                ui.small("Simplify short line segments for smaller G-code. Zero disables it; arcs and start points are preserved.");
+            });
+            changed |= field(
+                ui,
+                "Spot mark dwell",
+                &mut self.project.spot_mark_dwell,
+                " s",
+                0.01,
+                0.0..=300.0,
             );
             ui.collapsing("Machine / GRBL", |ui| {
                 changed |= field(
@@ -1481,6 +1564,68 @@ fn optional_field(
     .inner
 }
 
+fn scale_fields(ui: &mut egui::Ui, definition: &mut Definition) -> bool {
+    let mut scales = definition.scales();
+    let mut changed = false;
+    for (label, value) in [("Scale X", &mut scales.x), ("Scale Y", &mut scales.y)] {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("1.0×")
+                    .on_hover_text(format!("Reset {label} to the imported size"))
+                    .clicked()
+                {
+                    *value = 1.;
+                    changed = true;
+                }
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(value)
+                            .speed(0.01)
+                            .range(0.0001..=10000.)
+                            .suffix("×")
+                            .min_decimals(2)
+                            .max_decimals(6),
+                    )
+                    .changed();
+            });
+        });
+    }
+    if ui.small_button("Reset both to 1.0×").clicked() {
+        scales = P::new(1., 1.);
+        changed = true;
+    }
+    if changed {
+        definition.set_scales(scales);
+    }
+    changed
+}
+
+fn screen_point(rect: Rect, camera: P, zoom: f32, p: P) -> Pos2 {
+    rect.center()
+        + Vec2::new(
+            (p.x - camera.x) as f32 * zoom,
+            -(p.y - camera.y) as f32 * zoom,
+        )
+}
+
+fn resize_cursor(direction: Vec2) -> egui::CursorIcon {
+    match ((direction
+        .y
+        .atan2(direction.x)
+        .rem_euclid(std::f32::consts::PI)
+        / std::f32::consts::FRAC_PI_4)
+        .round() as i32)
+        .rem_euclid(4)
+    {
+        0 => egui::CursorIcon::ResizeHorizontal,
+        1 => egui::CursorIcon::ResizeNwSe,
+        2 => egui::CursorIcon::ResizeVertical,
+        _ => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
 fn absolute(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| {
         if path.is_absolute() {
@@ -1604,7 +1749,7 @@ impl App {
         }
     }
 
-    fn rotation_handle(&self, rect: Rect) -> Option<RotationHandle> {
+    fn part_frame(&self) -> Option<PartFrame> {
         let id = self.selected?;
         let instance = self.project.instances.iter().find(|i| i.id == id)?;
         let visual = self.visuals.iter().find(|v| v.id == id)?;
@@ -1622,20 +1767,70 @@ impl App {
                 P::new(max.x.max(p.x), max.y.max(p.y)),
             )
         });
-        let screen = |p: P| {
-            rect.center()
-                + Vec2::new(
-                    (p.x - self.camera.x) as f32 * self.zoom,
-                    -(p.y - self.camera.y) as f32 * self.zoom,
-                )
-        };
-        let anchor = screen(instance.position + P::new((min.x + max.x) * 0.5, max.y).rotate(angle));
+        Some(PartFrame {
+            position: instance.position,
+            angle,
+            min,
+            max,
+        })
+    }
+    fn rotation_handle(&self, rect: Rect) -> Option<RotationHandle> {
+        let frame = self.part_frame()?;
+        let screen = |p| screen_point(rect, self.camera, self.zoom, p);
+        let angle = frame.angle;
+        let anchor = screen(
+            frame.position + P::new((frame.min.x + frame.max.x) * 0.5, frame.max.y).rotate(angle),
+        );
         let knob = anchor + Vec2::new(-angle.sin() as f32, -angle.cos() as f32) * 32.;
         Some(RotationHandle {
-            pivot: screen(instance.position),
+            pivot: screen(frame.position),
             anchor,
             knob,
         })
+    }
+
+    fn scale_handles(&self, rect: Rect) -> Vec<ScaleHandle> {
+        let Some(frame) = self.part_frame() else {
+            return vec![];
+        };
+        let min = frame.min;
+        let max = frame.max;
+        let mid = (min + max) * 0.5;
+        [
+            (P::new(min.x, min.y), ScaleAxis::Both),
+            (P::new(mid.x, min.y), ScaleAxis::Y),
+            (P::new(max.x, min.y), ScaleAxis::Both),
+            (P::new(max.x, mid.y), ScaleAxis::X),
+            (P::new(max.x, max.y), ScaleAxis::Both),
+            (P::new(mid.x, max.y), ScaleAxis::Y),
+            (P::new(min.x, max.y), ScaleAxis::Both),
+            (P::new(min.x, mid.y), ScaleAxis::X),
+        ]
+        .into_iter()
+        .filter(|(p, axis)| match axis {
+            ScaleAxis::X => p.x.abs() > geometry::EPS,
+            ScaleAxis::Y => p.y.abs() > geometry::EPS,
+            ScaleAxis::Both => p.norm() > geometry::EPS,
+        })
+        .map(|(local, axis)| {
+            let direction = match axis {
+                ScaleAxis::X => P::new(1., 0.),
+                ScaleAxis::Y => P::new(0., 1.),
+                ScaleAxis::Both => local,
+            }
+            .rotate(frame.angle);
+            ScaleHandle {
+                position: screen_point(
+                    rect,
+                    self.camera,
+                    self.zoom,
+                    frame.position + local.rotate(frame.angle),
+                ),
+                axis,
+                cursor: resize_cursor(Vec2::new(direction.x as f32, -direction.y as f32)),
+            }
+        })
+        .collect()
     }
 
     fn refresh_visuals(&mut self) {
@@ -1648,7 +1843,10 @@ impl App {
             .iter()
             .map(|i| {
                 let contours = self.project.contours(i);
-                let shape = geometry::material(&contours);
+                let shape = self
+                    .project
+                    .definition(i.definition)
+                    .placement_shape(&contours);
                 let triangles = shape
                     .0
                     .iter()
@@ -1689,6 +1887,36 @@ impl App {
             })
             .collect();
         self.visuals_dirty = false;
+    }
+    fn contour_at(&self, point: P) -> Option<(u64, usize)> {
+        let tolerance = 6. / f64::from(self.zoom);
+        self.visuals
+            .iter()
+            .rev()
+            .filter(|v| {
+                point.x >= v.min.x - tolerance
+                    && point.x <= v.max.x + tolerance
+                    && point.y >= v.min.y - tolerance
+                    && point.y <= v.max.y + tolerance
+            })
+            .flat_map(|v| {
+                v.lines.iter().enumerate().filter_map(move |(index, line)| {
+                    let distance = line
+                        .windows(2)
+                        .map(|edge| geometry::segment_distance(point, edge[0], edge[1]))
+                        .fold(f64::INFINITY, f64::min);
+                    (distance <= tolerance).then_some((distance, (v.id, index)))
+                })
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, hit)| hit)
+    }
+    fn part_at(&self, point: P) -> Option<u64> {
+        self.visuals
+            .iter()
+            .rev()
+            .find(|v| geometry::point_inside(&v.shape, point))
+            .map(|v| v.id)
     }
     fn canvas(&mut self, ui: &mut egui::Ui) {
         self.refresh_visuals();
@@ -1760,18 +1988,27 @@ impl App {
         }
         let world = pointer.map(|p| to_world(p, self.camera, self.zoom));
         let handle = self.rotation_handle(rect);
-        let handle_pressed = handle.as_ref().is_some_and(|handle| {
-            ui.input(|i| i.pointer.press_origin())
-                .is_some_and(|p| p.distance(handle.knob) <= 14.)
+        let handles_enabled = !self.busy() && !self.pick_start && !self.mark_keepout;
+        let handle_pressed = handles_enabled
+            && handle.as_ref().is_some_and(|handle| {
+                ui.input(|i| i.pointer.press_origin())
+                    .is_some_and(|p| p.distance(handle.knob) <= 14.)
+            });
+        let scale_handles = if handles_enabled {
+            self.scale_handles(rect)
+        } else {
+            vec![]
+        };
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let scale_pressed = press_origin.and_then(|p| {
+            scale_handles
+                .iter()
+                .filter(|h| p.distance(h.position) <= 9.)
+                .min_by(|a, b| p.distance(a.position).total_cmp(&p.distance(b.position)))
         });
         if response.secondary_clicked()
             && let Some(p) = world
-            && let Some(id) = self
-                .visuals
-                .iter()
-                .rev()
-                .find(|v| geometry::point_inside(&v.shape, p))
-                .map(|v| v.id)
+            && let Some(id) = self.part_at(p)
         {
             if self.selected != Some(id) {
                 self.contour = 0;
@@ -1804,16 +2041,27 @@ impl App {
                     delta: 0.,
                     before: self.project.clone(),
                 });
+            } else if let Some(handle) =
+                scale_pressed.filter(|_| !self.mark_keepout && !self.pick_start)
+            {
+                let id = self.selected.unwrap();
+                let instance = self.project.instances.iter().find(|i| i.id == id).unwrap();
+                let definition = self.project.definition(instance.definition);
+                let angle = (definition.rotation + instance.angle).to_radians();
+                let origin = to_world(press_origin.unwrap(), self.camera, self.zoom);
+                self.scale_drag = Some(ScaleDrag {
+                    definition: definition.id,
+                    position: instance.position,
+                    angle,
+                    start: (origin - instance.position).rotate(-angle),
+                    axis: handle.axis,
+                    cursor: handle.cursor,
+                    before: self.project.clone(),
+                });
             } else if self.mark_keepout {
                 self.keepout_start = Some(p);
             } else if !self.pick_start {
-                let hit = self
-                    .visuals
-                    .iter()
-                    .rev()
-                    .find(|v| geometry::point_inside(&v.shape, p))
-                    .map(|v| v.id);
-                if let Some(id) = hit {
+                if let Some(id) = self.part_at(p) {
                     self.selected = Some(id);
                     let i = self.project.instances.iter().find(|i| i.id == id).unwrap();
                     self.drag = Some(Drag {
@@ -1844,6 +2092,40 @@ impl App {
                         drag.before.definition(drag.definition).rotation + delta;
                     self.visuals_dirty = true;
                 }
+            } else if let (Some(drag), Some(p)) = (&self.scale_drag, world) {
+                let local = (p - drag.position).rotate(-drag.angle);
+                let initial = drag.before.definition(drag.definition).scales();
+                let ratio_x = if drag.start.x.abs() > geometry::EPS {
+                    local.x / drag.start.x
+                } else {
+                    1.
+                };
+                let ratio_y = if drag.start.y.abs() > geometry::EPS {
+                    local.y / drag.start.y
+                } else {
+                    1.
+                };
+                let scales = match drag.axis {
+                    ScaleAxis::X => P::new((initial.x * ratio_x).clamp(0.0001, 10000.), initial.y),
+                    ScaleAxis::Y => P::new(initial.x, (initial.y * ratio_y).clamp(0.0001, 10000.)),
+                    ScaleAxis::Both if ui.input(|i| i.modifiers.shift) => P::new(
+                        (initial.x * ratio_x).clamp(0.0001, 10000.),
+                        (initial.y * ratio_y).clamp(0.0001, 10000.),
+                    ),
+                    ScaleAxis::Both => {
+                        let ratio = (local.x * drag.start.x + local.y * drag.start.y)
+                            / (drag.start.x * drag.start.x + drag.start.y * drag.start.y);
+                        let ratio = ratio.clamp(
+                            (0.0001 / initial.x).max(0.0001 / initial.y),
+                            (10000. / initial.x).min(10000. / initial.y),
+                        );
+                        initial * ratio
+                    }
+                };
+                self.project
+                    .definition_mut(drag.definition)
+                    .set_scales(scales);
+                self.visuals_dirty = true;
             } else if let (Some(d), Some(p)) = (&self.drag, world) {
                 if let Some(i) = self.project.instances.iter_mut().find(|i| i.id == d.id) {
                     i.position = d.start + (p - d.pointer);
@@ -1876,8 +2158,18 @@ impl App {
         }
         if response.drag_stopped()
             || (!ui.ctx().input(|i| i.focused)
-                && (self.drag.is_some() || self.rotate_drag.is_some()))
+                && (self.drag.is_some() || self.rotate_drag.is_some() || self.scale_drag.is_some()))
         {
+            if let Some(drag) = self.scale_drag.take()
+                && self
+                    .project
+                    .definition(drag.definition)
+                    .scales()
+                    .distance(drag.before.definition(drag.definition).scales())
+                    > 1e-8
+            {
+                self.commit(drag.before);
+            }
             if let Some(drag) = self.rotate_drag.take()
                 && (self.project.definition(drag.definition).rotation
                     - drag.before.definition(drag.definition).rotation)
@@ -1920,7 +2212,6 @@ impl App {
         }
         if response.clicked()
             && !self.busy()
-            && !handle_pressed
             && let Some(p) = world
         {
             if self.pick_start {
@@ -1929,8 +2220,10 @@ impl App {
                 {
                     let i = i.clone();
                     let d = self.project.definition(i.definition);
-                    let mut local = (p - i.position).rotate(-(d.rotation + i.angle).to_radians())
-                        * (1. / d.scale);
+                    let mut local = (p - i.position).rotate(-(d.rotation + i.angle).to_radians());
+                    let scales = d.scales();
+                    local.x /= scales.x;
+                    local.y /= scales.y;
                     if d.mirror {
                         local.x = -local.x;
                     }
@@ -1946,16 +2239,34 @@ impl App {
                 }
                 self.pick_start = false;
             } else if !self.mark_keepout {
-                self.selected = self
-                    .visuals
-                    .iter()
-                    .rev()
-                    .find(|v| geometry::point_inside(&v.shape, p))
-                    .map(|v| v.id);
-                self.contour = 0;
+                if let Some((id, contour)) = self.contour_at(p) {
+                    self.selected = Some(id);
+                    self.contour = contour;
+                } else if !handle_pressed && scale_pressed.is_none() {
+                    let part = self.part_at(p);
+                    if part != self.selected {
+                        self.selected = part;
+                        self.contour = 0;
+                    }
+                }
             }
         }
         self.refresh_visuals();
+        let (hovered_contour, hovered_part) = if response.hovered()
+            && !self.busy()
+            && !self.pick_start
+            && !self.mark_keepout
+            && !ui.input(|i| i.pointer.any_down())
+            && let Some(p) = world
+        {
+            if let Some(contour) = self.contour_at(p) {
+                (Some(contour), None)
+            } else {
+                (None, self.part_at(p))
+            }
+        } else {
+            (None, None)
+        };
         let camera = self.camera;
         let zoom = self.zoom;
         let screen = |p: P| {
@@ -2075,7 +2386,9 @@ impl App {
                     .plan
                     .as_ref()
                     .is_some_and(|p| p.issues.iter().any(|i| i.instance == Some(v.id)));
-            let fill = if !instance.enabled {
+            let fill = if hovered_part == Some(v.id) {
+                PART_HOVER
+            } else if !instance.enabled {
                 C::from_rgb(43, 49, 55)
             } else if selected {
                 C::from_rgb(84, 77, 55)
@@ -2101,9 +2414,16 @@ impl App {
             }
             painter.add(egui::Shape::mesh(mesh));
             for (index, line) in v.lines.iter().enumerate() {
+                let preselected = hovered_contour == Some((v.id, index))
+                    && !(selected && self.contour == index);
+                let stroke = if preselected {
+                    Stroke::new(3.5_f32, CONTOUR_HOVER)
+                } else {
+                    Stroke::new(if selected { 2.0_f32 } else { 1.2_f32 }, color)
+                };
                 painter.add(egui::Shape::line(
                     line.iter().map(|p| screen(*p)).collect(),
-                    Stroke::new(if selected { 2.0_f32 } else { 1.2_f32 }, color),
+                    stroke,
                 ));
                 if self.show_labels
                     && let Some(p) = line.first()
@@ -2127,19 +2447,73 @@ impl App {
                     color,
                 );
             }
-            if selected {
-                let r = Rect::from_two_pos(screen(v.min), screen(v.max)).expand(4.);
-                painter.rect_stroke(r, 0., Stroke::new(0.8_f32, GOLD), egui::StrokeKind::Outside);
+            if selected && let Some(frame) = self.part_frame() {
+                let min = frame.min;
+                let max = frame.max;
+                painter.add(egui::Shape::closed_line(
+                    [min, P::new(max.x, min.y), max, P::new(min.x, max.y)]
+                        .into_iter()
+                        .map(|p| screen(frame.position + p.rotate(frame.angle)))
+                        .collect(),
+                    Stroke::new(0.8_f32, GOLD),
+                ));
+                let scales = self.project.definition(instance.definition).scales();
+                let label = painter.layout_no_wrap(
+                    format!("X: {:.4}×  Y: {:.4}×", scales.x, scales.y),
+                    FontId::proportional(14.),
+                    GOLD,
+                );
+                let pos = screen(P::new(v.min.x, v.min.y)) + Vec2::new(0., 14.);
+                painter.rect_filled(Rect::from_min_size(pos, label.size()).expand(3.), 2., BG);
+                painter.galley(pos, label, GOLD);
             }
             first_contour += v.lines.len();
+        }
+        // Keep the selection wider than the toolpath so both show when they coincide.
+        if let Some(v) = self.visuals.iter().find(|v| self.selected == Some(v.id))
+            && let Some(line) = v.lines.get(self.contour).filter(|line| !line.is_empty())
+        {
+            let points: Vec<_> = line.iter().map(|p| screen(*p)).collect();
+            painter.add(egui::Shape::line(points.clone(), Stroke::new(6.0_f32, BG)));
+            painter.add(egui::Shape::line(points, Stroke::new(3.0_f32, CONTOUR)));
+            let label = painter.layout_no_wrap(
+                format!(
+                    "Contour {}",
+                    self.project.contour_number(v.id, self.contour)
+                ),
+                FontId::proportional(15.),
+                CONTOUR,
+            );
+            let position = screen(line[0]) + Vec2::new(10., 10.);
+            painter.rect_filled(
+                Rect::from_min_size(position, label.size()).expand(4.),
+                3.,
+                BG,
+            );
+            painter.galley(position, label, CONTOUR);
         }
         if self.show_paths
             && self.plan_revision == self.revision
             && self.drag.is_none()
             && self.rotate_drag.is_none()
+            && self.scale_drag.is_none()
             && let Some(plan) = &self.plan
         {
             let mut previous = None;
+            for mark in &plan.spot_marks {
+                let point = screen(mark.point);
+                if self.show_travel
+                    && let Some(p) = previous
+                {
+                    painter.line_segment(
+                        [screen(p), point],
+                        Stroke::new(0.7_f32, C::from_rgb(92, 129, 160)),
+                    );
+                }
+                painter.circle_stroke(point, 5., Stroke::new(1.5_f32, TOOLPATH));
+                painter.circle_filled(point, 1.5, TOOLPATH);
+                previous = Some(mark.point);
+            }
             for c in &plan.cuts {
                 let mut samples = c.path.samples(0.03);
                 if !samples.is_empty() {
@@ -2147,7 +2521,7 @@ impl App {
                 }
                 painter.add(egui::Shape::line(
                     samples.iter().map(|p| screen(*p)).collect(),
-                    Stroke::new(1.0_f32, GOLD),
+                    Stroke::new(1.5_f32, TOOLPATH),
                 ));
                 let start = c.path.vertices[0].p;
                 painter.line_segment(
@@ -2170,28 +2544,26 @@ impl App {
                 previous = Some(c.exit);
             }
         }
-        // Draw selection over toolpaths so kerf/lead preview cannot hide it.
-        if let Some(v) = self.visuals.iter().find(|v| self.selected == Some(v.id))
-            && let Some(line) = v.lines.get(self.contour).filter(|line| !line.is_empty())
-        {
-            let points: Vec<_> = line.iter().map(|p| screen(*p)).collect();
-            painter.add(egui::Shape::line(points.clone(), Stroke::new(6.0_f32, BG)));
-            painter.add(egui::Shape::line(points, Stroke::new(3.0_f32, CONTOUR)));
-            let label = painter.layout_no_wrap(
-                format!(
-                    "Contour {}",
-                    self.project.contour_number(v.id, self.contour)
-                ),
-                FontId::proportional(15.),
-                CONTOUR,
-            );
-            let position = screen(line[0]) + Vec2::new(10., 10.);
-            painter.rect_filled(
-                Rect::from_min_size(position, label.size()).expand(4.),
-                3.,
-                BG,
-            );
-            painter.galley(position, label, CONTOUR);
+        let mut over_scale = None;
+        if !self.busy() && !self.pick_start && !self.mark_keepout {
+            for handle in self.scale_handles(rect) {
+                let hovered = pointer.is_some_and(|p| p.distance(handle.position) <= 9.);
+                painter.rect(
+                    Rect::from_center_size(handle.position, Vec2::splat(9.)),
+                    1.,
+                    if hovered { GOLD } else { BG },
+                    Stroke::new(1.2_f32, GOLD),
+                    egui::StrokeKind::Inside,
+                );
+                if hovered {
+                    over_scale = Some(handle.cursor);
+                    response.clone().on_hover_text(match handle.axis {
+                        ScaleAxis::X => "Drag to scale X · Esc cancels",
+                        ScaleAxis::Y => "Drag to scale Y · Esc cancels",
+                        ScaleAxis::Both => "Drag to scale proportionally · Shift scales X/Y independently · Esc cancels",
+                    });
+                }
+            }
         }
         let mut over_rotation = false;
         if !self.busy()
@@ -2272,10 +2644,16 @@ impl App {
         );
         if self.mark_keepout || self.pick_start {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if let Some(drag) = &self.scale_drag {
+            ui.ctx().set_cursor_icon(drag.cursor);
         } else if self.drag.is_some() || self.rotate_drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if let Some(cursor) = over_scale {
+            ui.ctx().set_cursor_icon(cursor);
         } else if over_rotation {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        } else if hovered_contour.is_some() || hovered_part.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
     fn export_gcode(&mut self, allow_drc_errors: bool) {
@@ -2307,7 +2685,7 @@ impl App {
         egui::Modal::new(egui::Id::new("user_settings")).show(ctx, |ui| {
             ui.set_width(460.);
             ui.heading("Settings");
-            ui.label("Torch commands apply to all projects. Leave a field blank to use its default.");
+            ui.label("These G-code settings apply to all projects.");
             if let Err(error) = &self.settings {
                 ui.colored_label(RED, error);
             }
@@ -2333,7 +2711,17 @@ impl App {
                             .desired_rows(3)
                             .hint_text("M5"),
                     );
-                    ui.small("Runs before the first cut, after each cut and before the program ends.");
+                    ui.small("Runs at the start of the job, after each cut or spot mark, and before the program ends.");
+                    ui.add_space(8.);
+                    ui.strong("Between-contour G-code");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.values.between_contours)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text("G4 P1"),
+                    );
+                    ui.small("Runs after torch-off and before the next contour's rapid move. Leave blank to skip.");
                 });
             if let Some(error) = &draft.save_error {
                 ui.colored_label(RED, error);
@@ -2366,7 +2754,7 @@ impl App {
                 ui.set_width(500.);
                 ui.heading("Export with DRC issues?");
                 if let Some(plan) = &self.plan {
-                    ui.label(format!("{} issues; {} generated cutting paths.", plan.issues.len(), plan.cuts.len()));
+                    ui.label(format!("{} issues · {} cuts · {} spot marks", plan.issues.len(), plan.cuts.len(), plan.spot_marks.len()));
                     egui::ScrollArea::vertical().max_height(230.).show(ui, |ui| {
                         for issue in &plan.issues {
                             if ui.selectable_label(false, RichText::new(issue_label(&self.project, issue)).color(RED)).clicked() {
@@ -2381,7 +2769,7 @@ impl App {
                     let parameters = self.project.require_cutting_parameters();
                     if let Err(e) = &parameters { ui.colored_label(GOLD, e.to_string()); }
                     let can_export = revision == self.revision && self.plan_revision == revision
-                        && parameters.is_ok() && !plan.cuts.is_empty();
+                        && parameters.is_ok() && plan.has_operations();
                     ui.horizontal(|ui| {
                         export = ui.add_enabled(can_export, egui::Button::new("Export anyway…")).clicked();
                         cancel |= ui.button("Cancel").clicked();
@@ -2527,7 +2915,7 @@ impl App {
                         .show(ctx, |ui| {
                             let d = self.project.definition_mut(did);
                             changed |= if scale {
-                                field(ui, "Scale", &mut d.scale, "×", 0.01, 0.0001..=10000.0)
+                                scale_fields(ui, d)
                             } else {
                                 field(
                                     ui,
@@ -2700,6 +3088,79 @@ mod tests {
         )
     }
     #[test]
+    fn canvas_previews_and_selects_outline_hits_with_a_part_already_selected() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-hole-click.svg",
+            vec![
+                rectangle(0., 0., 60., 40.),
+                rectangle(20., 10., 20., 20.),
+            ],
+            P::new(150., 150.),
+        );
+        app.fit = Some(ViewFit::Part(id));
+        canvas_frame(&ctx, &mut app, vec![]);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let hole_edge = screen_point(rect, app.camera, app.zoom, P::new(140., 150.));
+        let outer_edge = screen_point(rect, app.camera, app.zoom, P::new(120., 150.));
+        let body_hit = hole_edge - Vec2::new(12., 0.);
+        let hole_hit = hole_edge + Vec2::new(4., 0.);
+        let body_highlighted = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == PART_HOVER)
+            ))
+        };
+        let hover = canvas_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(body_hit)]);
+        assert!(body_highlighted(&hover));
+        assert_eq!(app.selected, None);
+
+        app.selected = Some(id);
+        let hover = canvas_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(hole_edge - Vec2::new(4., 0.))],
+        );
+        assert_eq!(app.contour, 0);
+        assert!(!body_highlighted(&hover));
+        assert!(hover.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Path(path)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(CONTOUR_HOVER)
+        )));
+        for (pos, selected, contour) in [
+            (hole_hit, Some(id), 1),
+            (body_hit, Some(id), 1),
+            (outer_edge, Some(id), 0),
+            (hole_hit, Some(id), 1),
+            (hole_edge + Vec2::new(8., 0.), None, 0),
+        ] {
+            canvas_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    pointer(true, pos, egui::PointerButton::Primary),
+                ],
+            );
+            let output = canvas_frame(
+                &ctx,
+                &mut app,
+                vec![pointer(false, pos, egui::PointerButton::Primary)],
+            );
+            assert_eq!(app.selected, selected);
+            assert_eq!(app.contour, contour);
+            if selected.is_some() {
+                text_position(&output, &format!("Contour {}", contour + 1));
+            } else {
+                assert!(!body_highlighted(&output));
+            }
+        }
+    }
+
+    #[test]
     fn drc_issue_click_selects_its_contour_and_fits_only_the_affected_part() {
         let ctx = egui::Context::default();
         let mut app = App::new();
@@ -2863,6 +3324,297 @@ mod tests {
             app.project
                 .definition(app.project.instances[0].definition)
                 .mirror
+        );
+        assert_eq!(app.undo.len(), 1);
+    }
+
+    #[test]
+    fn scale_side_handle_changes_one_local_axis_and_linked_copies_with_one_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-axis-scaling.svg",
+            vec![rectangle(0., 0., 80., 40.)],
+            P::new(150., 150.),
+        );
+        let did = app.project.instances[0].definition;
+        app.project
+            .definition_mut(did)
+            .set_scales(P::new(1.25, 0.8));
+        app.project.definition_mut(did).rotation = 37.;
+        app.project.instances[0].angle = 23.;
+        app.project.copy(id, true);
+        let independent = app.project.copy(id, false);
+        app.selected = Some(id);
+        app.fit = Some(ViewFit::Part(id));
+        canvas_frame(&ctx, &mut app, vec![]);
+        let before = serde_json::to_value(&app.project).unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let handle = app
+            .scale_handles(rect)
+            .into_iter()
+            .find(|h| matches!(h.axis, ScaleAxis::X))
+            .unwrap();
+        let pivot = app.rotation_handle(rect).unwrap().pivot;
+        let finish = pivot + (handle.position - pivot) * 1.5;
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(handle.position),
+                pointer(true, handle.position, egui::PointerButton::Primary),
+            ],
+        );
+        canvas_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(finish)]);
+        assert!(app.scale_drag.is_some());
+        assert!(
+            app.project
+                .definition(did)
+                .scales()
+                .distance(P::new(1.875, 0.8))
+                < 1e-5
+        );
+        assert!(app.undo.is_empty());
+        canvas_frame(&ctx, &mut app, vec![]);
+        assert!(
+            app.project
+                .definition(did)
+                .scales()
+                .distance(P::new(1.875, 0.8))
+                < 1e-5
+        );
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![pointer(false, finish, egui::PointerButton::Primary)],
+        );
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.drc_due);
+        assert_eq!(app.project.instances[0].position, P::new(150., 150.));
+        let independent = app
+            .project
+            .instances
+            .iter()
+            .find(|i| i.id == independent)
+            .unwrap();
+        assert_eq!(
+            app.project.definition(independent.definition).scales(),
+            P::new(1.25, 0.8)
+        );
+        app.undo_action(false);
+        assert_eq!(serde_json::to_value(&app.project).unwrap(), before);
+    }
+
+    #[test]
+    fn corner_scaling_is_proportional_and_escape_restores_both_factors() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-corner-scaling.svg",
+            vec![rectangle(0., 0., 80., 40.)],
+            P::new(150., 150.),
+        );
+        let did = app.project.instances[0].definition;
+        app.selected = Some(id);
+        app.fit = Some(ViewFit::Part(id));
+        canvas_frame(&ctx, &mut app, vec![]);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let handle = app
+            .scale_handles(rect)
+            .into_iter()
+            .find(|h| matches!(h.axis, ScaleAxis::Both))
+            .unwrap();
+        let pivot = app.rotation_handle(rect).unwrap().pivot;
+        let finish = pivot + (handle.position - pivot) * 0.75;
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(handle.position),
+                pointer(true, handle.position, egui::PointerButton::Primary),
+            ],
+        );
+        canvas_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(finish)]);
+        assert!(
+            app.project
+                .definition(did)
+                .scales()
+                .distance(P::new(0.75, 0.75))
+                < 1e-5
+        );
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(app.project.definition(did).scales(), P::new(1., 1.));
+        assert!(app.scale_drag.is_none());
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn scale_controls_reset_either_axis_or_both_to_the_imported_size() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-reset-scales.svg",
+            vec![rectangle(0., 0., 80., 40.)],
+            P::new(150., 150.),
+        );
+        let did = app.project.instances[0].definition;
+        app.project.definition_mut(did).set_scales(P::new(2., 3.));
+        app.selected = Some(id);
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        let resets: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "1.0×" => {
+                    Some(t.pos + Vec2::splat(5.))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resets.len(), 2);
+        for (pos, expected) in [(resets[0], P::new(1., 3.)), (resets[1], P::new(1., 1.))] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    pointer(true, pos, egui::PointerButton::Primary),
+                ],
+            );
+            frame(
+                &ctx,
+                &mut app,
+                vec![pointer(false, pos, egui::PointerButton::Primary)],
+            );
+            assert_eq!(app.project.definition(did).scales(), expected);
+        }
+        app.project.definition_mut(did).set_scales(P::new(2., 3.));
+        app.visuals_dirty = true;
+        let output = frame(&ctx, &mut app, vec![]);
+        let pos = text_position(&output, "Reset both to 1.0×");
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer(true, pos, egui::PointerButton::Primary),
+            ],
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![pointer(false, pos, egui::PointerButton::Primary)],
+        );
+        assert_eq!(app.project.definition(did).scales(), P::new(1., 1.));
+    }
+
+    #[test]
+    fn manual_start_pick_inverts_independent_scales_and_ignores_hidden_handles() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-start-pick.svg",
+            vec![rectangle(0., 0., 80., 40.)],
+            P::new(150., 150.),
+        );
+        let did = app.project.instances[0].definition;
+        let definition = app.project.definition_mut(did);
+        definition.set_scales(P::new(1.5, 0.75));
+        definition.mirror = true;
+        definition.rotation = 37.;
+        app.project.instances[0].angle = 23.;
+        app.selected = Some(id);
+        app.fit = Some(ViewFit::Part(id));
+        canvas_frame(&ctx, &mut app, vec![]);
+        app.pick_start = true;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let world = P::new(150., 150.) + P::new(60., 0.).rotate(60_f64.to_radians());
+        let pos = screen_point(rect, app.camera, app.zoom, world);
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer(true, pos, egui::PointerButton::Primary),
+            ],
+        );
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![pointer(false, pos, egui::PointerButton::Primary)],
+        );
+        assert!(!app.pick_start);
+        let start = app.project.definition(did).overrides[&0].start.unwrap();
+        assert!(start.distance(P::new(0., 20.)) < 1e-4);
+        assert_eq!(app.project.definition(did).scales(), P::new(1.5, 0.75));
+    }
+
+    #[test]
+    fn shift_corner_drag_can_scale_x_and_y_independently() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        let id = part(
+            &mut app,
+            "synthetic-free-corner-scaling.svg",
+            vec![rectangle(0., 0., 80., 40.)],
+            P::new(150., 150.),
+        );
+        let did = app.project.instances[0].definition;
+        app.selected = Some(id);
+        app.fit = Some(ViewFit::Part(id));
+        canvas_frame(&ctx, &mut app, vec![]);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let handle = app
+            .scale_handles(rect)
+            .into_iter()
+            .find(|h| matches!(h.axis, ScaleAxis::Both))
+            .unwrap();
+        let pivot = app.rotation_handle(rect).unwrap().pivot;
+        let delta = handle.position - pivot;
+        let finish = pivot + Vec2::new(delta.x * 0.5, delta.y * 0.8);
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(handle.position),
+                pointer(true, handle.position, egui::PointerButton::Primary),
+            ],
+        );
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                modifiers: egui::Modifiers::SHIFT,
+                events: vec![egui::Event::PointerMoved(finish)],
+                ..Default::default()
+            },
+            |ui| app.canvas(ui),
+        );
+        assert!(
+            app.project
+                .definition(did)
+                .scales()
+                .distance(P::new(0.5, 0.8))
+                < 1e-5
+        );
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![pointer(false, finish, egui::PointerButton::Primary)],
         );
         assert_eq!(app.undo.len(), 1);
     }
